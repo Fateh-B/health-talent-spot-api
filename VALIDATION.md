@@ -28,7 +28,7 @@ ou fusion de `main` / `maintenance/officine-v2-clean`. Aucune donnée réelle ut
 - Ruff et pip check : réussis.
 - **25 tests Python/API : réussis**, sur MongoDB 8 locale dans une base aléatoire
   `medhire_v3_test_*`, remise à zéro exclusivement dans ce périmètre fictif.
-- **9 tests de parcours Chromium : réussis** (38,7 secondes pour la dernière exécution). Base jetable
+- **9 tests de parcours Chromium : réussis**. Base jetable
   distincte `medhire_v3_test_browser` sur 127.0.0.1:27019. Le setup crée des comptes
   fictifs, les emails restent dans une boîte simulée.
 - Construction des deux images Docker : réussie. Pile conteneurisée réellement
@@ -50,7 +50,9 @@ Les parcours navigateur couvrent accueil/offres/filtres, candidat/favoris/
 candidature/contact/statuts/avis confirmé, confidentialité/CVthèque, brouillon/
 publication/suspension/clôture, mot de passe oublié, responsive à 390 px,
 inscription/validation email, administration TOTP/modération et retour à l’offre
-après connexion avec filtre urgent. Desktop Chromium et mobile simulé seulement.
+après connexion avec filtre urgent. Contrôle mobile supplémentaire des espaces connectés candidat/recruteur ;
+les boutons du tableau de bord recruteur se replient désormais sur petit écran.
+Desktop Chromium et mobile simulé seulement.
 
 Un avertissement de dépréciation non bloquant de Starlette/httpx reste visible.
 Les tests Windows, Safari, Firefox et appareils réels n’ont pas été exécutés.
