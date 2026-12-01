@@ -1,24 +1,63 @@
-"""Données fictives locales uniquement. N'efface jamais de collection."""
+"""Jeu fictif V3 local, ajouts seulement, aucune donnée réelle ou V2."""
 
 import os
 import sys
 from pathlib import Path
 
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 if (
-    os.environ.get("APP_ENV") not in ("test", "development")
-    or not os.environ.get("MONGODB_DB", "").startswith("officine_test")
-    or os.environ.get("MONGODB_URI") != "mongodb://127.0.0.1:27018"
+    os.getenv("APP_ENV") not in ("test", "development")
+    or os.getenv("MONGODB_DB") not in ("medhire_v3_dev_demo", "medhire_v3_test_browser")
+    or os.getenv("MONGODB_URI")
+    not in ("mongodb://127.0.0.1:27019", "mongodb://mongo:27017")
 ):
-    raise SystemExit(
-        "Seed autorisé uniquement sur MongoDB local :27018 et officine_test*"
-    )
-import main
+    raise SystemExit("Uniquement bases fictives locales V3 sur 127.0.0.1:27019")
+import main  # noqa: E402 — après les garde-fous de la base fictive
+from v3_models import Profile, Establishment, Job  # noqa: E402
+
+PROFILE = {
+    "name": "Candidat Fictif",
+    "professionId": "vendeur-pharmacie",
+    "establishmentIds": ["OFFICINE"],
+    "location": "Alger",
+    "commune": "Kouba",
+    "skills": ["Accueil", "Conseil", "Gestion des stocks"],
+    "experienceYears": 3,
+    "availableFrom": "2026-01-01",
+    "contracts": ["CDI"],
+    "visibility": "PRIVATE",
+    "qualificationIds": [],
+}
+JOB = {
+    "title": "Vendeur en pharmacie",
+    "establishmentId": "OFFICINE",
+    "professionId": "vendeur-pharmacie",
+    "location": "Alger",
+    "commune": "Kouba",
+    "contractType": "CDI",
+    "salary": 50000,
+    "requiredSkills": "Accueil conseil gestion des stocks",
+    "description": "Accueil et conseil en officine, gestion des commandes et des stocks au sein de notre équipe.",
+}
+ESTABLISHMENT = {
+    "name": "Pharmacie Fictive",
+    "establishmentId": "OFFICINE",
+    "location": "Alger",
+    "commune": "Kouba",
+    "address": "10 rue fictive",
+    "phone": "0555000000",
+    "registrationNumber": "TEST-42",
+}
 
 main.ensure_indexes()
 for email, role, name in [
-    ("candidat@example.test", "CANDIDATE", "Amel — démonstration"),
-    ("officine@example.test", "RECRUITER", "Pharmacie — démonstration"),
+    ("candidat@example.test", "CANDIDATE", "Amel Fictive"),
+    ("officine@example.test", "RECRUITER", "Pharmacie Fictive"),
+    ("clinique@example.test", "RECRUITER", "Clinique Fictive"),
+    ("admin@example.test", "ADMIN", "Administration Fictive"),
 ]:
     main.db.users.update_one(
         {"email": email},
@@ -26,75 +65,69 @@ for email, role, name in [
             "$setOnInsert": {
                 "name": name,
                 "role": role,
-                "passwordHash": main.v2_hash("DemoOfficine42!"),
+                "passwordHash": main.password_hash("DemoMedHire42!"),
                 "emailVerified": True,
                 "createdAt": main.utcnow(),
+                **({"totpSecret": "JBSWY3DPEHPK3PXP"} if role == "ADMIN" else {}),
             }
         },
         upsert=True,
     )
 c = main.db.users.find_one({"email": "candidat@example.test"})
-r = main.db.users.find_one({"email": "officine@example.test"})
-main.db.candidates.update_one(
-    {"userId": c["_id"]},
-    {
-        "$setOnInsert": {
-            "name": c["name"],
-            "title": "Préparateur en pharmacie",
-            "location": "Alger",
-            "commune": "Kouba",
-            "about": "Profil fictif de démonstration, aucune personne réelle.",
-            "skills": ["Conseil au comptoir", "Gestion des stocks"],
-            "visible": True,
-            "education": "Formation fictive en préparation pharmaceutique",
-            "experience": "3 ans",
-            "availability": "Immédiate",
-        }
-    },
-    upsert=True,
-)
-main.db.pharmacies.update_one(
-    {"userId": r["_id"]},
-    {
-        "$setOnInsert": {
-            "name": r["name"],
-            "location": "Alger",
-            "commune": "Kouba",
-            "address": "Adresse fictive de démonstration",
-            "phone": "0555000000",
-            "registrationNumber": "DEMO-EXEMPLE",
-            "approved": True,
-            "sector": "OFFICINE",
-            "country": "DZ",
-        }
-    },
-    upsert=True,
-)
-for title, location, salary in [
-    ("Préparateur en pharmacie", "Alger", 65000),
-    ("Pharmacien assistant", "Oran", 90000),
-    ("Vendeur en pharmacie", "Constantine", 45000),
+if not main.db.candidates.find_one({"userId": c["_id"]}):
+    main.v3_service.save_profile(
+        Profile(
+            **{
+                **PROFILE,
+                "name": c["name"],
+                "visibility": "VERIFIED",
+                "allowContact": True,
+                "emailAlerts": True,
+            }
+        ),
+        c,
+    )
+for email, sector, profession, qualifications, title in [
+    (
+        "officine@example.test",
+        "OFFICINE",
+        "vendeur-pharmacie",
+        [],
+        "Vendeur en pharmacie — démonstration",
+    ),
+    (
+        "clinique@example.test",
+        "CLINIQUE",
+        "infirmier",
+        ["diplome-infirmier"],
+        "Infirmier — démonstration",
+    ),
 ]:
-    main.db.joboffers.update_one(
-        {"recruiterId": r["_id"], "title": title},
+    u = main.db.users.find_one({"email": email})
+    main.db.establishments.update_one(
+        {"userId": u["_id"]},
         {
             "$setOnInsert": {
-                "sector": "OFFICINE",
-                "location": location,
-                "commune": "Centre",
-                "country": "DZ",
-                "contractType": "CDI",
-                "salary": salary,
-                "salaryPeriod": "MOIS",
-                "description": "Offre fictive de démonstration. Accueil et conseil en officine, suivi des commandes et gestion des stocks.",
-                "requiredSkills": "Conseil, organisation, travail en équipe",
-                "experienceLevel": "INTERMEDIAIRE",
-                "status": "OPEN",
-                "createdAt": main.utcnow(),
-                "postedDate": main.utcnow(),
-                "applicants": 0,
+                **Establishment(
+                    **{**ESTABLISHMENT, "name": u["name"], "establishmentId": sector}
+                ).model_dump(),
+                "approved": True,
             }
         },
         upsert=True,
     )
-print("Démonstration fictive prête — aucune donnée existante supprimée.")
+    if not main.db.joboffers.find_one({"recruiterId": u["_id"], "title": title}):
+        main.v3_service.save_job(
+            Job(
+                **{
+                    **JOB,
+                    "title": title,
+                    "establishmentId": sector,
+                    "professionId": profession,
+                    "qualificationIds": qualifications,
+                    "urgent": sector == "OFFICINE",
+                }
+            ),
+            u,
+        )
+print("Démonstration V3 fictive prête, sans suppression.")

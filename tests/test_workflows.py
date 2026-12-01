@@ -3,111 +3,8 @@ from io import BytesIO
 from urllib.parse import urlparse, parse_qs
 from bson import ObjectId
 from pypdf import PdfWriter
-import pyotp
 import main
-
-JOB = {
-    "title": "Préparateur en pharmacie",
-    "location": "Alger",
-    "commune": "Kouba",
-    "contractType": "CDI",
-    "salary": 65000,
-    "description": "Accueil et conseil des clients en pharmacie, gestion des stocks et suivi des commandes.",
-}
-PROFILE = {
-    "name": "Candidat Fictif",
-    "title": "Préparateur en pharmacie",
-    "location": "Alger",
-    "visible": True,
-    "skills": ["Conseil"],
-}
-
-
-def login_as(client, email, role):
-    r = client.post(
-        "/api/auth/login",
-        json={"email": email, "password": "FictifPassword42!", "role": role},
-    )
-    assert r.status_code == 200, r.text
-    client.headers["X-CSRF-Token"] = r.json()["csrfToken"]
-
-
-def pharmacy(client, register):
-    user = register("RECRUITER", "pharmacie@example.test")
-    r = client.put(
-        "/api/my/pharmacy",
-        json={
-            "name": "Pharmacie Fictive",
-            "location": "Alger",
-            "commune": "Kouba",
-            "address": "10 rue fictive",
-            "phone": "0555000000",
-            "registrationNumber": "TEST-42",
-        },
-    )
-    assert r.status_code == 200, r.text
-    main.db.pharmacies.update_one(
-        {"userId": ObjectId(user["id"])}, {"$set": {"approved": True}}
-    )
-    r = client.post("/api/joboffers", json=JOB)
-    assert r.status_code == 201, r.text
-    return user, r.json()
-
-
-def test_full_recruitment_and_private_messages(client, register):
-    recruiter, job = pharmacy(client, register)
-    candidate = register()
-    assert (
-        client.put("/api/candidates/" + candidate["id"], json=PROFILE).status_code
-        == 200
-    )
-    assert client.post("/api/jobs/" + job["id"] + "/save").status_code == 200
-    assert len(client.get("/api/my/saved").json()) == 1
-    app = client.post(
-        "/api/jobs/" + job["id"] + "/apply", json={"message": "Candidature fictive"}
-    )
-    assert app.status_code == 201, app.text
-    app = app.json()
-    assert client.post("/api/jobs/" + job["id"] + "/apply", json={}).status_code == 409
-    assert (
-        client.post(
-            "/api/applications/" + app["id"] + "/messages", json={"body": "Bonjour"}
-        ).status_code
-        == 201
-    )
-    login_as(client, "pharmacie@example.test", "RECRUITER")
-    assert len(client.get("/api/recruiter/applications").json()) == 1
-    assert client.get("/api/candidates/" + candidate["id"]).status_code == 200
-    assert (
-        client.patch(
-            "/api/applications/" + app["id"] + "/status", json={"status": "ENTRETIEN"}
-        ).status_code
-        == 200
-    )
-    assert len(client.get("/api/applications/" + app["id"] + "/messages").json()) == 1
-    assert (
-        client.post(
-            "/api/applications/" + app["id"] + "/messages",
-            json={"body": "Entretien proposé"},
-        ).status_code
-        == 201
-    )
-    stranger = register(email="stranger@example.test")
-    assert stranger["id"] != candidate["id"]
-    assert client.get("/api/applications/" + app["id"] + "/messages").status_code == 404
-    assert (
-        client.patch(
-            "/api/applications/" + app["id"] + "/status", json={"status": "ACCEPTEE"}
-        ).status_code
-        == 403
-    )
-    login_as(client, "candidate@example.test", "CANDIDATE")
-    assert client.get("/api/my/applications").json()[0]["status"] == "ENTRETIEN"
-    assert len(client.get("/api/my/notifications").json()) == 2
-    assert client.patch("/api/my/notifications/read").status_code == 200
-    assert all(n["read"] for n in client.get("/api/my/notifications").json())
-    assert client.delete("/api/jobs/" + job["id"] + "/save").status_code == 200
-    assert not client.get("/api/my/saved").json()
+from tests_support import PROFILE, JOB, login_as
 
 
 def test_session_csrf_origin_and_logout_revocation(client, register):
@@ -160,16 +57,6 @@ def test_cross_profile_and_role_escalation(client, register):
         ).status_code
         == 422
     )
-
-
-def test_unverified_recruiter_and_officine_approval(client, register):
-    register("RECRUITER", "pharmacie@example.test", verified=False)
-    assert client.post("/api/joboffers", json=JOB).status_code == 403
-    main.db.users.update_one(
-        {"email": "pharmacie@example.test"}, {"$set": {"emailVerified": True}}
-    )
-    assert client.post("/api/joboffers", json=JOB).status_code == 403
-    assert client.get("/api/candidates").status_code == 403
 
 
 def test_email_verification_and_reset_revoke_sessions(client, register):
@@ -272,88 +159,6 @@ def test_pdf_upload_and_access_control(client, register):
     assert client.get("/api/candidates/" + user["id"] + "/cv").status_code == 200
     register(email="stranger@example.test")
     assert client.get("/api/candidates/" + user["id"] + "/cv").status_code == 403
-
-
-def test_offer_ownership_edit_and_close(client, register):
-    user, job = pharmacy(client, register)
-    assert (
-        client.put(
-            "/api/my/jobs/" + job["id"], json={**JOB, "salary": 70000}
-        ).status_code
-        == 200
-    )
-    assert (
-        client.patch(
-            "/api/my/jobs/" + job["id"] + "/status", json={"status": "CLOSED"}
-        ).status_code
-        == 200
-    )
-    assert not client.get("/api/joboffers").json()
-    register("RECRUITER", "other@example.test")
-    assert (
-        client.patch(
-            "/api/my/jobs/" + job["id"] + "/status", json={"status": "OPEN"}
-        ).status_code
-        == 404
-    )
-    assert client.put("/api/my/jobs/" + job["id"], json=JOB).status_code == 403
-
-
-def test_admin_mfa_and_audit(client, register):
-    recruiter = register("RECRUITER", "pharmacie@example.test")
-    client.put(
-        "/api/my/pharmacy",
-        json={
-            "name": "Test Officine",
-            "location": "Alger",
-            "commune": "Kouba",
-            "address": "rue fictive",
-            "phone": "0555000000",
-            "registrationNumber": "TEST",
-        },
-    )
-    secret = pyotp.random_base32()
-    admin = main.db.users.insert_one(
-        {
-            "name": "Admin Test",
-            "email": "admin@example.test",
-            "role": "ADMIN",
-            "passwordHash": main.v2_hash("FictifPassword42!"),
-            "totpSecret": secret,
-            "emailVerified": True,
-        }
-    ).inserted_id
-    payload = {
-        "email": "admin@example.test",
-        "password": "FictifPassword42!",
-        "role": "ADMIN",
-    }
-    assert client.post("/api/auth/login", json=payload).status_code == 401
-    r = client.post(
-        "/api/auth/login", json={**payload, "otp": pyotp.TOTP(secret).now()}
-    )
-    assert r.status_code == 200, r.text
-    client.headers["X-CSRF-Token"] = r.json()["csrfToken"]
-    assert client.get("/api/admin/overview").status_code == 200
-    assert (
-        client.patch(
-            "/api/admin/pharmacies/" + recruiter["id"], json={"approved": True}
-        ).status_code
-        == 200
-    )
-    assert main.db.audit.count_documents({"action": "pharmacy.approval"}) == 1
-    assert (
-        client.patch(
-            "/api/admin/users/" + str(admin), json={"disabled": True}
-        ).status_code
-        == 403
-    )
-    assert (
-        client.patch(
-            "/api/admin/users/" + recruiter["id"], json={"disabled": True}
-        ).status_code
-        == 200
-    )
 
 
 def test_legacy_password_compatibility():
@@ -469,49 +274,4 @@ def test_pdf_active_content_rejected(client, register):
             files={"file": ("cv.pdf", stream.getvalue(), "application/pdf")},
         ).status_code
         == 422
-    )
-
-
-def test_revoked_pharmacy_cannot_reopen_offers(client, register):
-    recruiter, job = pharmacy(client, register)
-    main.db.pharmacies.update_one(
-        {"userId": ObjectId(recruiter["id"])}, {"$set": {"approved": False}}
-    )
-    assert (
-        client.patch(
-            "/api/my/jobs/" + job["id"] + "/status", json={"status": "CLOSED"}
-        ).status_code
-        == 200
-    )
-    assert (
-        client.patch(
-            "/api/my/jobs/" + job["id"] + "/status", json={"status": "OPEN"}
-        ).status_code
-        == 403
-    )
-
-
-def test_pharmacy_changes_require_reapproval_and_close_existing_jobs(client, register):
-    _, job = pharmacy(client, register)
-    r = client.put(
-        "/api/my/pharmacy",
-        json={
-            "name": "Officine Modifiée Fictive",
-            "location": "Alger",
-            "commune": "Kouba",
-            "address": "Nouvelle adresse fictive",
-            "phone": "0555000000",
-            "registrationNumber": "TEST-42",
-        },
-    )
-    assert r.status_code == 200
-    assert not r.json()["approved"]
-    assert (
-        main.db.joboffers.find_one({"_id": ObjectId(job["id"])})["status"] == "CLOSED"
-    )
-    assert (
-        client.patch(
-            "/api/my/jobs/" + job["id"] + "/status", json={"status": "OPEN"}
-        ).status_code
-        == 403
     )

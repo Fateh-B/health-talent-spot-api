@@ -1,6 +1,12 @@
-"""Officine Talents — API sécurisée, uniquement recrutement en pharmacie d'officine."""
+"""MedHire V3 — recrutement santé, permissions et données de développement isolées."""
 
 import os
+import asyncio
+import logging
+from contextlib import suppress
+from types import SimpleNamespace
+from medhire_v3 import MedHireService, register_routes
+from email_delivery import flush
 import re
 import hmac
 import base64
@@ -24,14 +30,37 @@ load_dotenv()
 
 @asynccontextmanager
 async def lifespan(app):
+    validate_runtime()
     ensure_indexes()
-    yield
+
+    async def mail_worker():
+        while True:
+            try:
+                await asyncio.to_thread(flush, db, ENVIRONMENT)
+            except Exception:
+                logging.getLogger("medhire.email").warning(
+                    "File email temporairement indisponible"
+                )
+            await asyncio.sleep(3)
+
+    task = (
+        asyncio.create_task(mail_worker())
+        if ENVIRONMENT != "test" and os.getenv("EMAIL_WORKER_ENABLED", "true") == "true"
+        else None
+    )
+    try:
+        yield
+    finally:
+        if task:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
 
-app = FastAPI(title="Officine Talents API", version="2.1.0", lifespan=lifespan)
+app = FastAPI(title="MedHire V3 API", version="3.0.0", lifespan=lifespan)
 ALLOWED_ORIGINS = [
     x.strip().rstrip("/")
-    for x in os.getenv("FRONTEND_ORIGINS", "http://localhost:5173").split(",")
+    for x in os.getenv("FRONTEND_ORIGINS", "http://127.0.0.1:3000").split(",")
     if x.strip()
 ]
 app.add_middleware(
@@ -41,7 +70,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-CSRF-Token"],
 )
-DB_NAME = os.getenv("MONGODB_DB", "officine_test")
+DB_NAME = os.getenv("MONGODB_DB", "medhire_v3_dev")
 ENVIRONMENT = os.getenv("APP_ENV", "development")
 if ENVIRONMENT not in ("test", "development", "staging", "production"):
     raise RuntimeError("APP_ENV invalide")
@@ -49,27 +78,20 @@ if ENVIRONMENT in ("staging", "production") and (
     not os.getenv("MONGODB_URI") or not os.getenv("MONGODB_DB")
 ):
     raise RuntimeError("MongoDB doit être configuré explicitement hors développement")
-if ENVIRONMENT in ("test", "development") and not DB_NAME.startswith("officine_test"):
-    raise RuntimeError(
-        "Les environnements locaux doivent utiliser une base officine_test dédiée"
-    )
-if ENVIRONMENT == "staging" and not DB_NAME.startswith("officine_staging"):
-    raise RuntimeError(
-        "La préproduction doit utiliser une base officine_staging dédiée"
-    )
+expected_prefix = {
+    "test": "medhire_v3_test",
+    "development": "medhire_v3_dev",
+    "staging": "medhire_v3_staging",
+    "production": "medhire_v3_prod",
+}[ENVIRONMENT]
+if not DB_NAME.startswith(expected_prefix):
+    raise RuntimeError("V3 exige une base dédiée avec le préfixe " + expected_prefix)
 db = MongoClient(
-    os.environ.get("MONGODB_URI", "mongodb://127.0.0.1:27017"),
+    os.environ.get("MONGODB_URI", "mongodb://127.0.0.1:27019"),
     serverSelectionTimeoutMS=5000,
 )[DB_NAME]
 ROLES = ("CANDIDATE", "RECRUITER")
-TITLES = (
-    "Pharmacien d'officine",
-    "Pharmacien assistant",
-    "Préparateur en pharmacie",
-    "Vendeur en pharmacie",
-)
-CONTRACTS = ("CDI", "CDD", "REMPLACEMENT_PONCTUEL")
-COOKIE = "officine_session"
+COOKIE = "medhire_v3_session"
 
 
 # Ne jamais générer une clé éphémère en prod : provoquer explicitement une erreur si absente.
@@ -80,6 +102,23 @@ def secret_key():
             503, "Configuration SESSION_SECRET manquante (32 caractères minimum)"
         )
     return secret.encode()
+
+
+def validate_runtime():
+    secret_key()
+    if ENVIRONMENT in ("staging", "production"):
+        if os.getenv("COOKIE_SECURE") != "true" or os.getenv("MAIL_MODE") != "smtp":
+            raise RuntimeError(
+                "HTTPS, cookies sécurisés et emails SMTP sont obligatoires"
+            )
+        if not ALLOWED_ORIGINS or any(
+            not x.startswith("https://") for x in ALLOWED_ORIGINS
+        ):
+            raise RuntimeError("Origines HTTPS explicites obligatoires")
+        if not os.getenv("PUBLIC_FRONTEND_URL", "").startswith("https://"):
+            raise RuntimeError("URL publique HTTPS obligatoire")
+        if any(not os.getenv(key) for key in ("SMTP_HOST", "SMTP_FROM", "CLAMAV_HOST")):
+            raise RuntimeError("Configurer SMTP et antivirus avant la préproduction")
 
 
 def utcnow():
@@ -102,10 +141,13 @@ def normalized_email(email: str):
 def verify_password(password: str, stored: str):
     """Accepte les mots de passe v2 et les anciens hash PBKDF2 de l'API initiale."""
     try:
-        if stored.startswith("v2$"):
-            _, salt, digest = stored.split("$")
+        if stored.startswith(("v2$", "v3$")):
+            version, salt, digest = stored.split("$")
             actual = hashlib.pbkdf2_hmac(
-                "sha256", password.encode(), bytes.fromhex(salt), 310000
+                "sha256",
+                password.encode(),
+                bytes.fromhex(salt),
+                600000 if version == "v3" else 310000,
             )
         else:
             salt, digest = stored.split(":")
@@ -119,10 +161,10 @@ def verify_password(password: str, stored: str):
         return False
 
 
-def v2_hash(password: str):
+def password_hash(password: str):
     salt = secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 310000)
-    return "v2$" + salt.hex() + "$" + digest.hex()
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600000)
+    return "v3$" + salt.hex() + "$" + digest.hex()
 
 
 def signed_session(user):
@@ -273,73 +315,6 @@ class Login(StrictModel):
     role: Literal["CANDIDATE", "RECRUITER", "ADMIN"]
 
 
-class JobInput(StrictModel):
-    title: Literal[
-        "Pharmacien d'officine",
-        "Pharmacien assistant",
-        "Préparateur en pharmacie",
-        "Vendeur en pharmacie",
-    ]
-    sector: Literal["OFFICINE"] = "OFFICINE"
-    specialty: Optional[str] = Field(default=None, max_length=100)
-    location: str = Field(min_length=2, max_length=100)
-    contractType: Literal["CDI", "CDD", "REMPLACEMENT_PONCTUEL"]
-    salary: int = Field(gt=0, le=10000000)
-    salaryPeriod: Literal["MOIS", "JOUR", "HEURE"] = "MOIS"
-    experienceLevel: Literal["DEBUTANT", "INTERMEDIAIRE", "EXPERIMENTE"] = "DEBUTANT"
-    genderPreference: Literal["HOMME_OU_FEMME", "HOMME", "FEMME"] = "HOMME_OU_FEMME"
-    description: str = Field(min_length=30, max_length=10000)
-    requiredSkills: str = Field(default="", max_length=3000)
-    commune: str = Field(default="", max_length=100)
-    country: Literal["DZ"] = "DZ"
-
-
-class Experience(StrictModel):
-    position: str = Field(max_length=120)
-    company: str = Field(max_length=120)
-    period: str = Field(max_length=100)
-    description: str = Field(default="", max_length=1000)
-
-
-class ProfileInput(StrictModel):
-    name: Optional[str] = Field(default=None, max_length=120)
-    title: Optional[str] = Field(default=None, max_length=120)
-    location: Optional[str] = Field(default=None, max_length=100)
-    experience: Optional[str] = Field(default=None, max_length=120)
-    availability: Optional[str] = Field(default=None, max_length=120)
-    about: Optional[str] = Field(default=None, max_length=4000)
-    skills: Optional[list[str]] = Field(default=None, max_length=40)
-
-    @field_validator("skills")
-    @classmethod
-    def valid_skills(cls, values):
-        if values and any(len(v) > 100 for v in values):
-            raise ValueError("Compétence trop longue")
-        return values
-
-    professionalExperiences: Optional[list[Experience]] = Field(
-        default=None, max_length=20
-    )
-    education: str = Field(default="", max_length=2000)
-    languages: str = Field(default="", max_length=200)
-    commune: str = Field(default="", max_length=100)
-    phone: str = Field(default="", max_length=30)
-    country: Literal["DZ"] = "DZ"
-    visible: Optional[bool] = None
-
-
-class ApplicationInput(BaseModel):
-    message: str = Field(default="", max_length=3000)
-
-
-class StatusInput(BaseModel):
-    status: Literal["EN_REVUE", "ENTRETIEN", "ACCEPTEE", "REFUSEE"]
-
-
-class MessageInput(BaseModel):
-    body: str = Field(min_length=1, max_length=3000)
-
-
 def ensure_indexes():
     secret_key()
     if ENVIRONMENT in ("staging", "production"):
@@ -353,7 +328,6 @@ def ensure_indexes():
             or not os.getenv("SMTP_FROM")
         ):
             raise RuntimeError("SMTP réel obligatoire hors environnement de test")
-    db.pharmacies.create_index("userId", unique=True)
     db.files.create_index("userId", unique=True)
     db.sessions.create_index("expiresAt", expireAfterSeconds=0)
     db.tokens.create_index("expiresAt", expireAfterSeconds=0)
@@ -365,10 +339,10 @@ def ensure_indexes():
     )
     db.joboffers.create_index([("recruiterId", ASCENDING), ("status", ASCENDING)])
     db.candidates.create_index([("userId", ASCENDING)])
-    db.messages.create_index([("applicationId", ASCENDING), ("createdAt", ASCENDING)])
     db.saved_jobs.create_index(
         [("candidateId", ASCENDING), ("jobId", ASCENDING)], unique=True
     )
+    v3_service.setup()
 
 
 def write_cookie(response: Response, token: str, csrf: str):
@@ -393,7 +367,7 @@ def signup(data: Signup, response: Response, request: Request):
         raise HTTPException(409, "Adresse email déjà utilisée")
     document = {
         "email": email,
-        "passwordHash": v2_hash(data.password),
+        "passwordHash": password_hash(data.password),
         "role": data.role,
         "name": data.name.strip(),
         "phone": data.phone,
@@ -452,290 +426,6 @@ def logout(response: Response, request: Request, user=Depends(current_user)):
         secure=os.getenv("COOKIE_SECURE", "true").lower() == "true",
         samesite=os.getenv("COOKIE_SAMESITE", "lax"),
     )
-    return {"ok": True}
-
-
-@app.get("/api/joboffers")
-def get_jobs():
-    return [
-        serialize(x)
-        for x in db.joboffers.find(
-            {"sector": "OFFICINE", "status": "OPEN", "title": {"$in": TITLES}}
-        )
-        .sort("createdAt", -1)
-        .limit(200)
-    ]
-
-
-@app.get("/api/joboffers/{job_id}")
-def get_job(job_id: str):
-    job = db.joboffers.find_one({"_id": identifier(job_id), "sector": "OFFICINE"})
-    if not job:
-        raise HTTPException(404, "Offre introuvable")
-    return serialize(job)
-
-
-@app.post("/api/joboffers", status_code=201)
-def create_job(data: JobInput, user=Depends(role_required("RECRUITER"))):
-    require_verified(user)
-    if not db.pharmacies.find_one({"userId": user["_id"], "approved": True}):
-        raise HTTPException(
-            403, "Votre officine doit être validée par un administrateur"
-        )
-    now = utcnow()
-    doc = data.model_dump()
-    doc.update(
-        {
-            "recruiterId": user["_id"],
-            "postedDate": now,
-            "createdAt": now,
-            "updatedAt": now,
-            "experience": doc["experienceLevel"],
-            "applicants": 0,
-            "rating": 0,
-            "status": "OPEN",
-        }
-    )
-    doc["_id"] = db.joboffers.insert_one(doc).inserted_id
-    return serialize(doc)
-
-
-@app.get("/api/my/jobs")
-def own_jobs(user=Depends(role_required("RECRUITER"))):
-    return [
-        serialize(x)
-        for x in db.joboffers.find({"recruiterId": user["_id"]}).sort("createdAt", -1)
-    ]
-
-
-class JobStatusInput(StrictModel):
-    status: Literal["OPEN", "CLOSED"]
-
-
-@app.patch("/api/my/jobs/{job_id}/status")
-def close_job(
-    job_id: str, data: JobStatusInput, user=Depends(role_required("RECRUITER"))
-):
-    query = {"_id": identifier(job_id), "recruiterId": user["_id"]}
-    if not db.joboffers.find_one(query):
-        raise HTTPException(404, "Offre introuvable")
-    if data.status == "OPEN":
-        require_verified(user)
-        if not db.pharmacies.find_one({"userId": user["_id"], "approved": True}):
-            raise HTTPException(403, "Officine non validée")
-    updated = db.joboffers.find_one_and_update(
-        query,
-        {"$set": {"status": data.status, "updatedAt": utcnow()}},
-        return_document=True,
-    )
-    return serialize(updated)
-
-
-@app.get("/api/candidates")
-def candidates(user=Depends(role_required("RECRUITER"))):
-    require_verified(user)
-    if not db.pharmacies.find_one({"userId": user["_id"], "approved": True}):
-        raise HTTPException(403, "Officine non validée")
-    profiles = db.candidates.find({"visible": True, "title": {"$in": TITLES}}).limit(
-        100
-    )
-    return [serialize(p) for p in profiles]
-
-
-@app.get("/api/candidates/{candidate_id}")
-def candidate_detail(candidate_id: str, user=Depends(current_user)):
-    if user["role"] == "RECRUITER":
-        require_verified(user)
-        if not db.pharmacies.find_one({"userId": user["_id"], "approved": True}):
-            raise HTTPException(403, "Officine non validée")
-    target = identifier(candidate_id)
-    if user["role"] == "CANDIDATE" and user["_id"] != target:
-        raise HTTPException(403, "Accès interdit")
-    query = (
-        {"userId": target}
-        if user["role"] == "CANDIDATE"
-        else {"$or": [{"userId": target}, {"_id": target}]}
-    )
-    profile = db.candidates.find_one(query)
-    related = db.applications.find_one(
-        {"candidateId": target, "recruiterId": user["_id"]}
-    )
-    if not profile or (
-        user["role"] == "RECRUITER" and not profile.get("visible") and not related
-    ):
-        raise HTTPException(404, "Profil introuvable")
-    owner = db.users.find_one({"_id": profile.get("userId")})
-    if not owner or owner.get("disabled"):
-        raise HTTPException(404, "Profil introuvable")
-    return serialize(profile)
-
-
-@app.put("/api/candidates/{candidate_id}")
-def update_candidate(
-    candidate_id: str, data: ProfileInput, user=Depends(role_required("CANDIDATE"))
-):
-    if identifier(candidate_id) != user["_id"]:
-        raise HTTPException(403, "Modification d'un autre profil interdite")
-    values = data.model_dump(exclude_unset=True)
-    if values.get("title") and values["title"] not in TITLES:
-        raise HTTPException(422, "Métier hors officine")
-    if (
-        "professionalExperiences" in values
-        and values["professionalExperiences"] is not None
-        and len(values["professionalExperiences"]) > 20
-    ):
-        raise HTTPException(422, "Trop d'expériences")
-    if (
-        "skills" in values
-        and values["skills"] is not None
-        and len(values["skills"]) > 40
-    ):
-        raise HTTPException(422, "Trop de compétences")
-    identity = {k: values[k] for k in ("name", "phone") if values.get(k)}
-    if identity:
-        db.users.update_one({"_id": user["_id"]}, {"$set": identity})
-    values["updatedAt"] = utcnow()
-    db.candidates.update_one(
-        {"userId": user["_id"]},
-        {"$set": values, "$setOnInsert": {"createdAt": utcnow()}},
-        upsert=True,
-    )
-    return serialize(db.candidates.find_one({"userId": user["_id"]}))
-
-
-@app.post("/api/jobs/{job_id}/apply", status_code=201)
-def apply(
-    job_id: str, data: ApplicationInput, user=Depends(role_required("CANDIDATE"))
-):
-    require_verified(user)
-    if not db.candidates.find_one({"userId": user["_id"], "title": {"$in": TITLES}}):
-        raise HTTPException(422, "Complétez votre profil officinal avant de postuler")
-    job = db.joboffers.find_one(
-        {"_id": identifier(job_id), "sector": "OFFICINE", "status": "OPEN"}
-    )
-    if not job:
-        raise HTTPException(404, "Offre indisponible")
-    doc = {
-        "jobId": job["_id"],
-        "candidateId": user["_id"],
-        "recruiterId": job["recruiterId"],
-        "message": data.message,
-        "status": "ENVOYEE",
-        "createdAt": utcnow(),
-        "updatedAt": utcnow(),
-    }
-    try:
-        doc["_id"] = db.applications.insert_one(doc).inserted_id
-    except DuplicateKeyError:
-        raise HTTPException(409, "Vous avez déjà postulé à cette offre")
-    db.joboffers.update_one({"_id": job["_id"]}, {"$inc": {"applicants": 1}})
-    notify(job["recruiterId"], "Nouvelle candidature", "Une candidature a été reçue.")
-    return serialize(doc)
-
-
-@app.get("/api/my/applications")
-def my_applications(user=Depends(role_required("CANDIDATE"))):
-    result = []
-    for a in db.applications.find({"candidateId": user["_id"]}).sort("createdAt", -1):
-        doc = serialize(a)
-        job = db.joboffers.find_one({"_id": a["jobId"]})
-        doc["jobTitle"] = job.get("title") if job else "Offre supprimée"
-        result.append(doc)
-    return result
-
-
-@app.get("/api/recruiter/applications")
-def recruiter_applications(user=Depends(role_required("RECRUITER"))):
-    result = []
-    for a in db.applications.find({"recruiterId": user["_id"]}).sort("createdAt", -1):
-        doc = serialize(a)
-        candidate = db.users.find_one({"_id": a["candidateId"]})
-        job = db.joboffers.find_one({"_id": a["jobId"]})
-        doc["candidateName"] = candidate.get("name") if candidate else "Candidat"
-        doc["jobTitle"] = job.get("title") if job else "Offre"
-        result.append(doc)
-    return result
-
-
-@app.patch("/api/applications/{application_id}/status")
-def application_status(
-    application_id: str, data: StatusInput, user=Depends(role_required("RECRUITER"))
-):
-    from pymongo import ReturnDocument
-
-    item = db.applications.find_one_and_update(
-        {"_id": identifier(application_id), "recruiterId": user["_id"]},
-        {"$set": {"status": data.status, "updatedAt": utcnow()}},
-        return_document=ReturnDocument.AFTER,
-    )
-    if not item:
-        raise HTTPException(404, "Candidature introuvable")
-    notify(item["candidateId"], "Candidature mise à jour", data.status)
-    return serialize(item)
-
-
-def access_application(application_id: str, user):
-    a = db.applications.find_one({"_id": identifier(application_id)})
-    if not a or user["_id"] not in (a["candidateId"], a["recruiterId"]):
-        raise HTTPException(404, "Candidature introuvable")
-    return a
-
-
-@app.get("/api/applications/{application_id}/messages")
-def messages(application_id: str, user=Depends(current_user)):
-    a = access_application(application_id, user)
-    return [
-        serialize(x)
-        for x in db.messages.find({"applicationId": a["_id"]})
-        .sort("createdAt", 1)
-        .limit(500)
-    ]
-
-
-@app.post("/api/applications/{application_id}/messages", status_code=201)
-def send_message(application_id: str, data: MessageInput, user=Depends(current_user)):
-    a = access_application(application_id, user)
-    doc = {
-        "applicationId": a["_id"],
-        "senderId": str(user["_id"]),
-        "body": data.body.strip(),
-        "createdAt": utcnow(),
-    }
-    if not doc["body"]:
-        raise HTTPException(422, "Message vide")
-    doc["_id"] = db.messages.insert_one(doc).inserted_id
-    recipient = (
-        a["recruiterId"] if user["_id"] == a["candidateId"] else a["candidateId"]
-    )
-    notify(recipient, "Nouveau message", "Un message vous attend dans votre espace.")
-    return serialize(doc)
-
-
-@app.get("/api/my/saved")
-def saved_jobs(user=Depends(role_required("CANDIDATE"))):
-    ids = [x["jobId"] for x in db.saved_jobs.find({"candidateId": user["_id"]})]
-    return [
-        serialize(x)
-        for x in db.joboffers.find({"_id": {"$in": ids}, "sector": "OFFICINE"})
-    ]
-
-
-@app.post("/api/jobs/{job_id}/save")
-def save_job(job_id: str, user=Depends(role_required("CANDIDATE"))):
-    oid = identifier(job_id)
-    if not db.joboffers.find_one({"_id": oid, "sector": "OFFICINE"}):
-        raise HTTPException(404, "Offre introuvable")
-    db.saved_jobs.update_one(
-        {"candidateId": user["_id"], "jobId": oid},
-        {"$setOnInsert": {"createdAt": utcnow()}},
-        upsert=True,
-    )
-    return {"ok": True}
-
-
-@app.delete("/api/jobs/{job_id}/save")
-def unsave_job(job_id: str, user=Depends(role_required("CANDIDATE"))):
-    db.saved_jobs.delete_one({"candidateId": user["_id"], "jobId": identifier(job_id)})
     return {"ok": True}
 
 
@@ -818,7 +508,7 @@ def issue_email_token(user, purpose):
         message = EmailMessage()
         message["From"] = os.environ["SMTP_FROM"]
         message["To"] = user["email"]
-        message["Subject"] = "Officine Talents — " + (
+        message["Subject"] = "MedHire — " + (
             "Vérification de votre adresse"
             if purpose == "verify"
             else "Réinitialisation du mot de passe"
@@ -879,7 +569,7 @@ def reset_password(data: TokenInput, request: Request):
     db.users.update_one(
         {"_id": token["userId"]},
         {
-            "$set": {"passwordHash": v2_hash(data.password)},
+            "$set": {"passwordHash": password_hash(data.password)},
             "$inc": {"sessionVersion": 1},
         },
     )
@@ -915,7 +605,7 @@ def change_password(data: PasswordInput, user=Depends(current_user)):
     db.users.update_one(
         {"_id": user["_id"]},
         {
-            "$set": {"passwordHash": v2_hash(data.newPassword)},
+            "$set": {"passwordHash": password_hash(data.newPassword)},
             "$inc": {"sessionVersion": 1},
         },
     )
@@ -938,7 +628,17 @@ def delete_account(data: DeleteInput, user=Depends(current_user)):
             "$inc": {"sessionVersion": 1},
         },
     )
-    db.candidates.update_many({"userId": user["_id"]}, {"$set": {"visible": False}})
+    db.candidates.update_many(
+        {"userId": user["_id"]},
+        {
+            "$set": {
+                "visible": False,
+                "visibility": "PRIVATE",
+                "allowCV": False,
+                "allowContact": False,
+            }
+        },
+    )
     db.joboffers.update_many(
         {"recruiterId": user["_id"]}, {"$set": {"status": "CLOSED"}}
     )
@@ -946,54 +646,6 @@ def delete_account(data: DeleteInput, user=Depends(current_user)):
     return {
         "message": "Compte désactivé. La demande d'effacement sera traitée par l'administrateur selon les obligations de conservation."
     }
-
-
-class PharmacyInput(StrictModel):
-    name: str = Field(min_length=2, max_length=120)
-    location: str = Field(min_length=2, max_length=100)
-    commune: str = Field(min_length=2, max_length=100)
-    address: str = Field(min_length=5, max_length=300)
-    phone: str = Field(min_length=8, max_length=30)
-    registrationNumber: str = Field(min_length=3, max_length=100)
-    about: str = Field(default="", max_length=4000)
-    country: Literal["DZ"] = "DZ"
-    sector: Literal["OFFICINE"] = "OFFICINE"
-
-
-@app.get("/api/my/profile")
-def own_profile(user=Depends(current_user)):
-    collection = db.pharmacies if user["role"] == "RECRUITER" else db.candidates
-    item = collection.find_one({"userId": user["_id"]})
-    return serialize(item) if item else {"name": user.get("name", "")}
-
-
-@app.put("/api/my/pharmacy")
-def save_pharmacy(data: PharmacyInput, user=Depends(role_required("RECRUITER"))):
-    db.pharmacies.update_one(
-        {"userId": user["_id"]},
-        {"$set": {**data.model_dump(), "approved": False, "updatedAt": utcnow()}},
-        upsert=True,
-    )
-    db.joboffers.update_many(
-        {"recruiterId": user["_id"]},
-        {"$set": {"status": "CLOSED", "updatedAt": utcnow()}},
-    )
-    return serialize(db.pharmacies.find_one({"userId": user["_id"]}))
-
-
-@app.put("/api/my/jobs/{job_id}")
-def edit_job(job_id: str, data: JobInput, user=Depends(role_required("RECRUITER"))):
-    require_verified(user)
-    pharmacy = db.pharmacies.find_one({"userId": user["_id"], "approved": True})
-    if not pharmacy:
-        raise HTTPException(403, "Officine non validée")
-    result = db.joboffers.update_one(
-        {"_id": identifier(job_id), "recruiterId": user["_id"]},
-        {"$set": {**data.model_dump(), "updatedAt": utcnow()}},
-    )
-    if not result.matched_count:
-        raise HTTPException(404, "Offre introuvable")
-    return {"ok": True}
 
 
 @app.get("/api/my/notifications")
@@ -1070,7 +722,7 @@ def upload_cv(file: UploadFile = File(...), user=Depends(role_required("CANDIDAT
 def download_cv(candidate_id: str, user=Depends(current_user)):
     target = identifier(candidate_id)
     if target != user["_id"]:
-        candidate_detail(candidate_id, user)
+        v3_service.can_cv(candidate_id, user)
     doc = db.files.find_one({"userId": target})
     if not doc:
         raise HTTPException(404, "CV indisponible")
@@ -1083,57 +735,6 @@ def download_cv(candidate_id: str, user=Depends(current_user)):
             "X-Content-Type-Options": "nosniff",
         },
     )
-
-
-@app.get("/api/admin/overview")
-def admin_overview(user=Depends(role_required("ADMIN"))):
-    return {
-        "users": [
-            public_user(u)
-            | {
-                "disabled": bool(u.get("disabled")),
-                "deletionRequested": bool(u.get("deletionRequestedAt")),
-            }
-            for u in db.users.find().limit(200)
-        ],
-        "pharmacies": [serialize(x) for x in db.pharmacies.find().limit(200)],
-        "jobs": [serialize(x) for x in db.joboffers.find().limit(200)],
-    }
-
-
-class ModerationInput(StrictModel):
-    approved: bool
-
-
-@app.patch("/api/admin/pharmacies/{user_id}")
-def approve_pharmacy(
-    user_id: str, data: ModerationInput, user=Depends(role_required("ADMIN"))
-):
-    target = identifier(user_id)
-    result = db.pharmacies.update_one(
-        {"userId": target}, {"$set": {"approved": data.approved}}
-    )
-    if not result.matched_count:
-        raise HTTPException(404, "Officine introuvable")
-    db.audit.insert_one(
-        {
-            "actor": str(user["_id"]),
-            "action": "pharmacy.approval",
-            "target": user_id,
-            "approved": data.approved,
-            "createdAt": utcnow(),
-        }
-    )
-    if not data.approved:
-        db.joboffers.update_many(
-            {"recruiterId": target}, {"$set": {"status": "CLOSED"}}
-        )
-    notify(
-        target,
-        "Validation de l'officine",
-        "Officine validée" if data.approved else "Validation retirée",
-    )
-    return {"ok": True}
 
 
 class DisabledInput(StrictModel):
@@ -1158,7 +759,17 @@ def suspend_user(
     )
     db.sessions.delete_many({"userId": target})
     if data.disabled:
-        db.candidates.update_many({"userId": target}, {"$set": {"visible": False}})
+        db.candidates.update_many(
+            {"userId": target},
+            {
+                "$set": {
+                    "visible": False,
+                    "visibility": "PRIVATE",
+                    "allowCV": False,
+                    "allowContact": False,
+                }
+            },
+        )
         db.joboffers.update_many(
             {"recruiterId": target}, {"$set": {"status": "CLOSED"}}
         )
@@ -1222,7 +833,7 @@ def scan_pdf(content):
 def admin_close_job(job_id: str, user=Depends(role_required("ADMIN"))):
     result = db.joboffers.update_one(
         {"_id": identifier(job_id)},
-        {"$set": {"status": "CLOSED", "updatedAt": utcnow()}},
+        {"$set": {"status": "CLOSED", "moderated": True, "updatedAt": utcnow()}},
     )
     if not result.matched_count:
         raise HTTPException(404, "Offre introuvable")
@@ -1235,3 +846,17 @@ def admin_close_job(job_id: str, user=Depends(role_required("ADMIN"))):
         }
     )
     return {"ok": True}
+
+
+v3_service = MedHireService(
+    db,
+    SimpleNamespace(
+        identifier=identifier,
+        current_user=current_user,
+        role_required=role_required,
+        require_verified=require_verified,
+        public_user=public_user,
+        notify=notify,
+    ),
+)
+register_routes(app, v3_service)

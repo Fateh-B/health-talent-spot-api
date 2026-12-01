@@ -1,90 +1,91 @@
-# Préproduction et procédure d'ouverture
+# Préparer une préproduction MedHire V3
 
-## État et limites
+Aucun déploiement public ou de production n’est exécuté automatiquement.
+Le compose de démonstration Windows reste local et utilise des secrets connus.
 
-Le code et les images Docker peuvent être testés localement. La préproduction hébergée
-n'est pas publiée : aucun domaine, service SMTP réel ni secret d'exploitation n'a été
-fourni. Les emails sont testés avec une boîte fictive, et les tests antivirus locaux
-portent sur les refus de PDF actifs ; une validation complète avec ClamAV et SMTP
-réels est obligatoire avant ouverture. Aucune base réelle n'a été consultée ou modifiée.
+## Hébergement
 
-## Installation de préproduction
+MedHire contient un site React, un programme Python et MongoDB. Un hébergement
+Hostinger limité aux pages statiques/PHP ne suffit pas à lui seul. Un **VPS avec
+Docker** peut accueillir la pile ; l’autre possibilité est un hébergement Python
+séparé et MongoDB Atlas. Vérifier l’offre Hostinger avant d’acheter un domaine.
+Une préproduction HTTPS peut utiliser un sous-domaine déjà disponible chez
+l’hébergeur ; sa disponibilité dépend de l’offre. Aucun domaine n’est nécessaire
+pour la démonstration locale.
 
-1. Cloner les deux dépôts côte à côte, sur `maintenance/officine-v2-clean`, et relever
-   leurs identifiants de commit. Ne pas utiliser `main` ni un déploiement automatique.
-2. Copier `deploy/staging.env.example` dans un fichier privé hors de Git, accès 0600.
-   Générer des secrets aléatoires distincts pour MongoDB root, MongoDB applicatif et
-   SESSION_SECRET. Encoder le mot de passe applicatif dans l'URI MongoDB.
-3. Choisir un domaine HTTPS dédié et un service SMTP STARTTLS. Configurer les DNS
-   SPF, DKIM et DMARC du domaine expéditeur. Renseigner les valeurs réelles dans le
-   fichier privé. Ne jamais saisir les secrets dans un ticket ou un dépôt.
-4. Lancer sur le serveur prévu :
+## Configuration avant démarrage
 
-   ```sh
-   docker compose --env-file /chemin/prive/staging.env -f compose.staging.yml config --quiet
-   docker compose --env-file /chemin/prive/staging.env -f compose.staging.yml up -d --build
-   ```
+1. Cloner les deux branches `develop/medhire-v3` côte à côte. Épingler les deux
+   commits validés ensemble. Ne jamais copier une base réelle dans les tests.
+2. Créer une base vierge **medhire_v3_staging** avec un compte applicatif limité à
+   celle-ci. Le script `deploy/init-mongo.js` initialise ce compte sur un nouveau
+   volume uniquement, sans migration ni effacement. Pour Atlas, créer le compte
+   dans Atlas et adapter l’URI (TLS et liste réseau limitée).
+3. Fournir les variables ci-dessous dans un fichier de secrets hors Git.
+4. Installer le frontal HTTPS (Caddy, Nginx ou service de l’hébergeur) vers
+   **127.0.0.1:8090**. Ne pas exposer MongoDB, ClamAV ou l’API directement.
+5. Configurer un vrai prestataire SMTP avec STARTTLS, domaine expéditeur et
+   SPF/DKIM/DMARC. Vérifier les emails dans une boîte de préproduction autorisée.
+6. Prévoir ClamAV avec signatures à jour, surveillance et espace disque suffisant.
+   Sans antivirus disponible, les CV sont refusés en préproduction/production.
 
-   MongoDB n'expose aucun port. L'API utilise le compte `officine_app`, limité à
-   `officine_staging`. Le compte root ne sert qu'à l'initialisation et aux opérations
-   d'exploitation. Le frontend écoute seulement sur 127.0.0.1:8090 du serveur.
-5. Configurer un reverse proxy HTTPS externe vers 127.0.0.1:8090 ; rediriger HTTP vers
-   HTTPS, ajouter HSTS, limiter les corps à 3 Mo et appliquer une limite de requêtes
-   par IP avant le proxy applicatif. L'API ignore les en-têtes X-Forwarded-For non fiables.
-   Derrière Nginx, sa limite interne protège globalement le service ; le proxy externe
-   doit aussi porter les limites par client. Restreindre `/docs` et `/openapi.json` si exposés.
-6. Attendre que MongoDB et ClamAV soient prêts (signatures antivirus téléchargées).
-   Vérifier `/health`, puis créer l'administrateur avec `scripts/create_admin.py`
-   dans un conteneur temporaire ayant la même configuration privée. Ce script n'est
-   pas inclus dans l'image d'exécution : monter uniquement le script en lecture seule
-   sous `/app/scripts/create_admin.py`, exécuter avec `/app` dans PYTHONPATH.
-7. Créer uniquement des comptes fictifs en préproduction. Exécuter les parcours :
-   inscription, email réellement reçu, confirmation, récupération, changement de mot
-   de passe et invalidation des anciennes sessions, CV valide et fichier EICAR refusé,
-   profil officine, validation TOTP, publication, candidature, messages et fermeture.
-   Tester aussi le refus d'accès entre deux candidats et deux recruteurs indépendants.
+Variables du compose `compose.staging.yml` :
 
-Dans le cloud Codex, les builds réseau peuvent nécessiter la CA de la session :
-`docker build --secret id=proxy_ca,src=/etc/ssl/certs/ca-certificates.crt ...`.
-Ne jamais désactiver la vérification TLS. La CA de session n'est pas incluse dans les images.
+| Variable | Contenu |
+|---|---|
+| MONGO_ROOT_USER / MONGO_ROOT_PASSWORD | Compte d’initialisation, secret fort |
+| STAGING_DB_PASSWORD | Secret du compte `medhire_v3_app` |
+| STAGING_MONGODB_URI | URI vers **medhire_v3_staging**, avec compte applicatif et authSource correct |
+| SESSION_SECRET | Aléatoire, 32 caractères minimum, stable entre redémarrages |
+| STAGING_ORIGIN | URL HTTPS exacte de la préproduction |
+| SMTP_HOST / SMTP_PORT / SMTP_FROM | Prestataire SMTP, port 587 par défaut |
+| SMTP_USER / SMTP_PASSWORD | Identifiants du prestataire si requis |
 
-## Base existante et conservation
+Avec le Mongo du compose, une URI ressemble à
+`mongodb://medhire_v3_app:MOT_DE_PASSE_ENCODE@mongo:27017/medhire_v3_staging?authSource=medhire_v3_staging`.
+Encoder les caractères spéciaux du mot de passe dans l’URI.
+Ne pas utiliser les comptes de démonstration. La préproduction ne lance pas le seed.
 
-Aucune migration destructive n'est fournie. Les index uniques peuvent refuser de se
-créer si des doublons historiques existent : arrêter la mise en service et produire
-un inventaire sans supprimer de document. Les anciens comptes, profils et offres hors
-périmètre ne sont pas effacés. Les annonces publiques sont filtrées par secteur et métier.
-Les anciens profils devront être rapprochés de leur propriétaire après audit explicite.
-Ne jamais copier les données personnelles de production dans les tests.
+```sh
+docker compose --env-file .env.staging -p medhire-v3-staging -f compose.staging.yml config --quiet
+docker compose --env-file .env.staging -p medhire-v3-staging -f compose.staging.yml up --build -d
+docker compose --env-file .env.staging -p medhire-v3-staging -f compose.staging.yml exec api python scripts/create_admin.py
+```
 
-Avant toute mise en service sur une base existante : sauvegarde chiffrée, restauration
-sur une instance isolée autorisée, audit des doublons et du rattachement utilisateurs,
-plan de migration réversible et accord explicite. Utiliser un utilisateur MongoDB
-limité à la seule base, des connexions TLS, un réseau privé et le chiffrement des volumes.
-Les CV et secrets TOTP nécessitent les mêmes protections et restrictions d'accès.
+Le serveur refuse de démarrer en staging/production sans cookies sécurisés,
+origines HTTPS, URL HTTPS, secret, SMTP et antivirus configurés.
+Pour le contact public, transmettre `VITE_SUPPORT_EMAIL` comme argument de
+construction du frontend. Renseigner également l’identité de l’exploitant,
+les mentions légales et les durées de conservation approuvées avant ouverture.
 
-## Effacement et obligations légales
+## Validation avant autorisation de production
 
-Les demandes de fermeture sont visibles dans l'administration. Le compte est désactivé
-immédiatement. Le traitement définitif doit être réalisé par un opérateur habilité selon
-une politique de conservation validée ; aucun bouton de purge n'est fourni.
-Avant ouverture publique, compléter l'identité de l'exploitant, le contact pour les droits,
-les durées de conservation, l'hébergeur et les formalités applicables en Algérie.
-La page juridique actuelle indique explicitement les éléments restant à valider.
+Tester réellement en HTTPS : inscription, vérification, récupération du mot de
+passe, cookies, candidature et réception SMTP, antivirus disponible/indisponible,
+permissions, rôles, téléchargement CV, mobile et restauration de sauvegarde.
+Valider le catalogue des habilitations avec un professionnel du secteur : le
+catalogue initial constitue une base éditable et non une certification juridique.
+Le matching ne remplace jamais le contrôle des diplômes avant embauche.
 
-## Validation puis production, uniquement après autorisation
+Les tests locaux et les constructions Docker ne prouvent pas la délivrabilité
+réelle du SMTP, l’état des signatures antivirus ni la disponibilité de Hostinger.
+Faire un essai de charge, un contrôle sécurité indépendant et valider les
+obligations locales de traitement des données avant ouverture publique.
 
-- Archiver les rapports de tests et les deux identifiants de commit validés.
-- Vérifier SMTP réel, ClamAV réel, TLS, sauvegarde/restauration, alertes et permissions.
-- Définir la supervision : disponibilité /health, erreurs 5xx, livraison email,
-  expiration du certificat, signatures antivirus et capacité disque MongoDB.
-- Ne pas journaliser les mots de passe, cookies, liens email, CV ou corps des messages.
-- Séparer complètement la base, les identités SMTP, domaines et secrets de production.
-- Obtenir l'autorisation du propriétaire avant de publier en production.
-- Déployer les images exactes issues des commits validés ; conserver les images précédentes.
+## Exploitation et retour arrière
 
-Retour arrière : remettre les images antérieures et la configuration correspondante.
-Les ajouts de collections sont conservés ; aucune suppression ni restauration écrasant
-la base réelle ne doit être déclenchée automatiquement. Un changement de SESSION_SECRET
-invalide toutes les sessions et impose une reconnexion. Vérifier les anciens hash lors
-d'une répétition contrôlée de migration sans modifier les mots de passe réels.
+- Surveiller `/health`, les erreurs API, espace disque, sauvegardes et ClamAV.
+- Contrôler la file email dans Administration. Jusqu’à 5 tentatives avec reprise
+  après interruption ; les échecs peuvent être relancés. Le Message-ID reste stable.
+  La livraison SMTP est au moins une fois : une coupure après acceptation SMTP
+  peut créer un doublon ; le code ne prétend pas garantir exactement un email.
+- Sauvegardes chiffrées de **la base V3 choisie seulement**, accès limité et
+  procédure de restauration testée vers une nouvelle base isolée autorisée.
+  Ne jamais restaurer par-dessus `main`, V2 ou une base réelle pendant les tests.
+- Sauvegarder la liste des deux commits et les secrets hors Git avant mise à jour.
+  Pour revenir en arrière, redéployer les deux images précédentes V3 ensemble,
+  sans supprimer le volume. Ne pas lancer `down -v` sur un environnement réel.
+- Les journaux du frontal ne contiennent pas les paramètres des liens de
+  vérification/réinitialisation. Limiter leur conservation côté hébergeur.
+- Aucune migration des données V2 n’est incluse ou exécutée. Une éventuelle
+  migration sera un projet séparé, sauvegardé et explicitement autorisé.

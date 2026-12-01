@@ -23,7 +23,7 @@ main.db.users.insert_one(
         "email": email,
         "name": "Administration",
         "role": "ADMIN",
-        "passwordHash": main.v2_hash(password),
+        "passwordHash": main.password_hash(password),
         "totpSecret": secret,
         "emailVerified": True,
         "createdAt": main.utcnow(),

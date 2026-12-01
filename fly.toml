@@ -3,13 +3,14 @@
 # See https://fly.io/docs/reference/configuration/ for information about how to use this file.
 #
 
-app = 'health-talent-spot-api'
+# Hébergement historique désactivé : déploiement V3 séparé et autorisé seulement.
+# app = 'REMPLACER_PAR_UNE_NOUVELLE_APP_V3'
 primary_region = 'iad'
 
 [build]
 
 [http_service]
-  internal_port = 3000
+  internal_port = 3100
   force_https = true
   auto_stop_machines = 'stop'
   auto_start_machines = true

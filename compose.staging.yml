@@ -2,13 +2,13 @@
 # Reverse proxy HTTPS externe obligatoire. Aucun port MongoDB exposé.
 services:
   mongo:
-    image: mongo:7
+    image: mongo:8.0
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:?required}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?required}
       STAGING_DB_PASSWORD: ${STAGING_DB_PASSWORD:?required}
     volumes:
-      - staging_mongo:/data/db
+      - medhire_v3_staging:/data/db
       - ./deploy/init-mongo.js:/docker-entrypoint-initdb.d/init-mongo.js:ro
     restart: unless-stopped
   antivirus:
@@ -19,7 +19,7 @@ services:
     environment:
       APP_ENV: staging
       MONGODB_URI: ${STAGING_MONGODB_URI:?URI avec compte applicatif dédié required}
-      MONGODB_DB: officine_staging
+      MONGODB_DB: medhire_v3_staging
       SESSION_SECRET: ${SESSION_SECRET:?required}
       FRONTEND_ORIGINS: ${STAGING_ORIGIN:?https required}
       PUBLIC_FRONTEND_URL: ${STAGING_ORIGIN:?https required}
@@ -34,10 +34,20 @@ services:
       CLAMAV_HOST: antivirus
     depends_on: [mongo, antivirus]
     restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3100/health')"]
+      interval: 5s
+      retries: 20
+      start_period: 10s
   web:
-    build: ../health-talent-spot
+    build:
+      context: ../health-talent-spot
+      args:
+        VITE_DEMO_MODE: 'false'
+        VITE_SUPPORT_EMAIL: ${SUPPORT_EMAIL:-}
     ports: ['127.0.0.1:8090:8080']
-    depends_on: [api]
+    depends_on:
+      api: {condition: service_healthy}
     restart: unless-stopped
 volumes:
-  staging_mongo:
+  medhire_v3_staging:

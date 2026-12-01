@@ -8,12 +8,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.update(
     APP_ENV="test",
-    MONGODB_URI="mongodb://127.0.0.1:27018",
-    MONGODB_DB="officine_test_pytest_" + secrets.token_hex(6),
+    MONGODB_URI="mongodb://127.0.0.1:27019",
+    MONGODB_DB="medhire_v3_test_" + secrets.token_hex(6),
     SESSION_SECRET=secrets.token_hex(32),
     COOKIE_SECURE="false",
     COOKIE_SAMESITE="lax",
-    FRONTEND_ORIGINS="http://localhost:8080",
+    FRONTEND_ORIGINS="http://localhost:3000",
     MAIL_MODE="local",
 )
 import pytest
@@ -23,7 +23,7 @@ import main
 
 @pytest.fixture(autouse=True)
 def clean_test_db():
-    assert main.db.name.startswith("officine_test_pytest_")
+    assert main.db.name.startswith("medhire_v3_test_")
     for name in main.db.list_collection_names():
         main.db[name].delete_many({})
     main.ensure_indexes()
@@ -31,7 +31,7 @@ def clean_test_db():
 
 @pytest.fixture
 def client():
-    with TestClient(main.app, headers={"Origin": "http://localhost:8080"}) as c:
+    with TestClient(main.app, headers={"Origin": "http://localhost:3000"}) as c:
         yield c
 
 
