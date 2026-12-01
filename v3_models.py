@@ -43,6 +43,12 @@ class Model(BaseModel):
 
     @model_validator(mode="after")
     def commune_in_wilaya(self):
+        if getattr(self, "professionId", None) == "medecin" and not getattr(
+            self, "specialtyId", ""
+        ):
+            raise ValueError(
+                "Sélectionnez une spécialité médicale, ou Médecine générale"
+            )
         if hasattr(self, "commune") and hasattr(self, "location"):
             self.commune = canonical_commune(
                 self.location,

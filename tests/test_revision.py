@@ -81,6 +81,18 @@ def test_extended_specialties_and_no_arbitrary_job_defaults(client, register):
         values = {**JOB}
         values.pop(field)
         assert client.post("/api/joboffers", json=values).status_code == 422
+    assert (
+        client.post(
+            "/api/joboffers",
+            json={
+                **JOB,
+                "professionId": "medecin",
+                "establishmentId": "CABINET_MEDICAL",
+                "specialtyId": "",
+            },
+        ).status_code
+        == 422
+    )
     for contract in ("TEMPS_PARTIEL", "VACATION"):
         assert (
             client.post(
@@ -99,6 +111,30 @@ def test_extended_specialties_and_no_arbitrary_job_defaults(client, register):
     )
     assert r.status_code == 201, r.text
     assert r.json()["minimumExperience"] > 5
+    assert (
+        client.put(
+            "/api/my/establishment",
+            json={**ESTABLISHMENT, "establishmentId": "CABINET_MEDICAL"},
+        ).status_code
+        == 200
+    )
+    main.db.establishments.update_one(
+        {"userId": ObjectId(u["id"])}, {"$set": {"approved": True}}
+    )
+    medical = {
+        **JOB,
+        "title": "Médecin généraliste",
+        "professionId": "medecin",
+        "establishmentId": "CABINET_MEDICAL",
+        "specialtyId": "",
+    }
+    assert client.post("/api/joboffers", json=medical).status_code == 422
+    assert (
+        client.post(
+            "/api/joboffers", json={**medical, "specialtyId": "medecine-generale"}
+        ).status_code
+        == 201
+    )
 
 
 def test_latest_publication_before_older_urgent_and_draft(client, register):
