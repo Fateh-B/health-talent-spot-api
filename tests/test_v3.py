@@ -197,11 +197,25 @@ def test_drafts_urgent_search_pagination_and_ownership(client, register):
         client.put("/api/my/jobs/" + id, json={**JOB, "urgent": True}).status_code
         == 200
     )
+    from loyalty import award
+
+    award(
+        main.db,
+        ObjectId(user["id"]),
+        "search-fixture",
+        300,
+        "Crédit fictif pour tester la pagination",
+    )
     for n in range(3):
         assert (
             client.post(
                 "/api/joboffers",
-                json={**JOB, "title": "Vendeur " + str(n), "location": "Oran"},
+                json={
+                    **JOB,
+                    "title": "Vendeur " + str(n),
+                    "location": "Oran",
+                    "commune": "Oran",
+                },
             ).status_code
             == 201
         )

@@ -60,3 +60,7 @@ pour tester **Accès administrateur**. Il n’existe que dans les bases de démo
 
 Voir [déploiement](DEPLOYMENT.md), [architecture/confidentialité](docs/MEDHIRE_V3.md)
 et [validation](VALIDATION.md). L’audit Officine V2 conservé est historique.
+
+## Révision après retours
+
+Voir [les règles et la validation de la révision](docs/REVISION_2026-12-01.md). Les profils professionnels sont plus complets, le CV est généré depuis le profil et les publications sont soumises au quota/points. Ne pas importer de base réelle pour les essais.

@@ -10,6 +10,7 @@ services:
   api:
     build: .
     environment:
+      PREMIUM_JOB_POINTS: ${PREMIUM_JOB_POINTS:-100}
       APP_ENV: development
       MONGODB_URI: mongodb://mongo:27017
       MONGODB_DB: medhire_v3_dev_demo

@@ -7,6 +7,9 @@ from contextlib import suppress
 from types import SimpleNamespace
 from medhire_v3 import MedHireService, register_routes
 from email_delivery import flush
+from cv_pdf import generate
+from v3_models import professional_text, Profile
+import loyalty
 import re
 import hmac
 import base64
@@ -15,7 +18,7 @@ import secrets
 import json
 import unicodedata
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Literal
+from typing import Literal
 from contextlib import asynccontextmanager
 from bson import ObjectId
 from fastapi import FastAPI, HTTPException, Depends, Request, Response, UploadFile, File
@@ -245,6 +248,9 @@ def public_user(u):
         "role": u["role"],
         "phone": u.get("phone") or "",
         "emailVerified": bool(u.get("emailVerified")),
+        "emailValidationStatus": "VALIDATED"
+        if u.get("emailVerified")
+        else u.get("emailValidationStatus", "TO_VALIDATE"),
     }
 
 
@@ -292,12 +298,12 @@ class StrictModel(BaseModel):
             raise ValueError("Choisissez une wilaya algérienne")
         return choices[norm(value.strip())]
 
-    @field_validator("name", check_fields=False)
+    @field_validator("name", "phone", check_fields=False)
     @classmethod
     def nonempty_name(cls, value):
         if value is not None and len(value.strip()) < 2:
             raise ValueError("Nom trop court")
-        return value.strip() if value else value
+        return professional_text(value.strip()) if value else value
 
 
 class Signup(StrictModel):
@@ -305,7 +311,8 @@ class Signup(StrictModel):
     password: str = Field(min_length=10, max_length=128)
     role: Literal["CANDIDATE", "RECRUITER"]
     name: str = Field(min_length=2, max_length=120)
-    phone: Optional[str] = Field(default=None, max_length=30)
+    phone: str = Field(min_length=8, max_length=30)
+    referralCode: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,40}$")
 
 
 class Login(StrictModel):
@@ -373,6 +380,13 @@ def signup(data: Signup, response: Response, request: Request):
         "phone": data.phone,
         "createdAt": utcnow(),
     }
+    if data.referralCode:
+        sponsor = db.users.find_one(
+            {"referralCode": data.referralCode, "disabled": {"$ne": True}}
+        )
+        if sponsor:
+            document["invitedBy"] = sponsor["_id"]
+    document["emailValidationStatus"] = "IN_REVIEW"
     try:
         document["_id"] = db.users.insert_one(document).inserted_id
     except DuplicateKeyError:
@@ -582,6 +596,7 @@ def verify_email(data: TokenInput, request: Request):
     throttle(request, "verify", 20)
     token = consume_token(data.token, "verify")
     db.users.update_one({"_id": token["userId"]}, {"$set": {"emailVerified": True}})
+    loyalty.sync(db, db.users.find_one({"_id": token["userId"]}))
     return {"ok": True}
 
 
@@ -590,6 +605,9 @@ def resend_verification(request: Request, user=Depends(current_user)):
     throttle(request, "resend", 3)
     if not user.get("emailVerified"):
         issue_email_token(user, "verify")
+        db.users.update_one(
+            {"_id": user["_id"]}, {"$set": {"emailValidationStatus": "IN_REVIEW"}}
+        )
     return {"ok": True}
 
 
@@ -721,13 +739,31 @@ def upload_cv(file: UploadFile = File(...), user=Depends(role_required("CANDIDAT
 @app.get("/api/candidates/{candidate_id}/cv")
 def download_cv(candidate_id: str, user=Depends(current_user)):
     target = identifier(candidate_id)
-    if target != user["_id"]:
-        v3_service.can_cv(candidate_id, user)
-    doc = db.files.find_one({"userId": target})
-    if not doc:
-        raise HTTPException(404, "CV indisponible")
+    permitted = v3_service.can_cv(candidate_id, user) if target != user["_id"] else None
+    profile = db.candidates.find_one({"userId": target})
+    owner = db.users.find_one({"_id": target, "disabled": {"$ne": True}})
+    if not profile or not owner:
+        raise HTTPException(404, "Complétez votre profil pour générer le CV")
+    try:
+        Profile.model_validate(
+            {k: v for k, v in profile.items() if k in Profile.model_fields}
+        )
+    except ValueError:
+        raise HTTPException(
+            422,
+            "Complétez et enregistrez le profil professionnel avant de générer le CV",
+        )
+    if permitted is not None and user["role"] != "ADMIN":
+        profile = permitted
+        owner = {**owner, "email": permitted.get("contactEmail") or ""}
     return Response(
-        bytes(doc["content"]),
+        generate(
+            profile,
+            owner,
+            bool(
+                db.loyalty.find_one({"_id": target, "premiumUntil": {"$gt": utcnow()}})
+            ),
+        ),
         media_type="application/pdf",
         headers={
             "Content-Disposition": "attachment; filename=cv.pdf",

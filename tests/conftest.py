@@ -45,6 +45,7 @@ def register(client):
                 "password": "FictifPassword42!",
                 "role": role,
                 "name": "Compte Fictif",
+                "phone": "0555000000",
             },
         )
         assert result.status_code == 201, result.text

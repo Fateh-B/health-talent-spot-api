@@ -17,6 +17,7 @@ services:
   api:
     build: .
     environment:
+      PREMIUM_JOB_POINTS: ${PREMIUM_JOB_POINTS:-100}
       APP_ENV: staging
       MONGODB_URI: ${STAGING_MONGODB_URI:?URI avec compte applicatif dédié required}
       MONGODB_DB: medhire_v3_staging

@@ -1,6 +1,8 @@
 """Services V3 : catalogue, CVthèque privée, offres, emails, matching et avis autorisés."""
 
 import os
+import loyalty
+from locations import GEOGRAPHY
 import re
 from datetime import datetime, timezone
 from bson import ObjectId
@@ -48,6 +50,7 @@ class MedHireService:
         self.s = security
 
     def setup(self):
+        self.db.users.create_index("referralCode", unique=True, sparse=True)
         self.db.catalog.create_index("id", unique=True)
         self.db.catalog.create_index([("kind", 1), ("normalizedLabel", 1)], unique=True)
         for row in defaults():
@@ -182,11 +185,19 @@ class MedHireService:
                 for field in ("title", "description", "requiredSkills", "commune")
             ]
         total = self.db.joboffers.count_documents(query)
-        rows = (
-            self.db.joboffers.find(query)
-            .sort([("urgent", -1), ("createdAt", -1)])
-            .skip((page - 1) * page_size)
-            .limit(page_size)
+        rows = self.db.joboffers.aggregate(
+            [
+                {"$match": query},
+                {
+                    "$addFields": {
+                        "publicationDate": {"$ifNull": ["$publishedAt", "$createdAt"]}
+                    }
+                },
+                {"$sort": {"publicationDate": -1, "_id": -1}},
+                {"$skip": (page - 1) * page_size},
+                {"$limit": page_size},
+                {"$project": {"publicationDate": 0}},
+            ]
         )
         return {
             "items": [self.job_document(j) for j in rows],
@@ -213,6 +224,11 @@ class MedHireService:
             raise HTTPException(
                 422, "Le secteur doit correspondre à votre établissement"
             )
+        values["minimumExperience"] = {
+            "DEBUTANT": 0,
+            "INTERMEDIAIRE": 3,
+            "EXPERIMENTE": 5.01,
+        }[values["experienceLevel"]]
         values["qualificationIds"] = sorted(
             set(values["qualificationIds"])
             | set(profession.get("requiredQualificationIds", []))
@@ -223,6 +239,7 @@ class MedHireService:
             professionLabel=profession["label"],
             updatedAt=now(),
         )
+        requested_status = values["status"]
         if id:
             oid = self.s.identifier(id)
             existing = self.db.joboffers.find_one(
@@ -230,6 +247,14 @@ class MedHireService:
             )
             if existing and existing.get("moderated"):
                 raise HTTPException(403, "Offre suspendue par la modération")
+            if requested_status == "OPEN":
+                values["publishedAt"] = existing.get("publishedAt") or (
+                    existing.get("createdAt")
+                    if existing.get("status") == "OPEN"
+                    else now()
+                )
+                values["postedDate"] = values["publishedAt"]
+                loyalty.reserve_publication(self.db, user, oid)
             if not self.db.joboffers.update_one(
                 {"_id": oid, "recruiterId": user["_id"]}, {"$set": values}
             ).matched_count:
@@ -238,7 +263,20 @@ class MedHireService:
             values.update(
                 recruiterId=user["_id"], createdAt=now(), postedDate=now(), applicants=0
             )
+            values["status"] = "DRAFT"
             oid = self.db.joboffers.insert_one(values).inserted_id
+            if requested_status == "OPEN":
+                loyalty.reserve_publication(self.db, user, oid)
+                self.db.joboffers.update_one(
+                    {"_id": oid},
+                    {
+                        "$set": {
+                            "status": "OPEN",
+                            "publishedAt": now(),
+                            "postedDate": now(),
+                        }
+                    },
+                )
         job = self.db.joboffers.find_one({"_id": oid})
         if job["status"] == "OPEN":
             self.job_alerts(job)
@@ -263,12 +301,42 @@ class MedHireService:
     def save_profile(self, data, user):
         values = data.model_dump()
         profession = self.validate(values)
+        for exp in values["professionalExperiences"]:
+            if exp["establishmentProfileId"]:
+                linked = self.db.establishments.find_one(
+                    {
+                        "_id": self.s.identifier(exp["establishmentProfileId"]),
+                        "approved": True,
+                    }
+                )
+                owner = (
+                    self.db.users.find_one(
+                        {"_id": linked["userId"], "disabled": {"$ne": True}}
+                    )
+                    if linked
+                    else None
+                )
+                if not owner:
+                    raise HTTPException(422, "Établissement référencé indisponible")
+                for field in ("location", "commune", "address"):
+                    exp[field] = linked[field]
+                exp["company"] = linked["name"]
+        values["hasCV"] = True
         values["title"] = profession["label"]
         values["updatedAt"] = now()
         previous = self.db.candidates.find_one({"userId": user["_id"]}) or {}
-        verified = set(previous.get("verifiedQualificationIds", [])) & set(
-            values["qualificationIds"]
+        identity_changed = any(
+            previous.get(k) != values[k] for k in ("name", "professionId")
         )
+        values["profileValidated"] = bool(previous.get("profileValidated")) and not any(
+            previous.get(k) != values[k]
+            for k in ("name", "professionId", "education", "qualificationIds")
+        )
+        verified = (
+            set()
+            if identity_changed
+            else set(previous.get("verifiedQualificationIds", []))
+        ) & set(values["qualificationIds"])
         values["verifiedQualificationIds"] = sorted(verified)
         self.db.candidates.update_one(
             {"userId": user["_id"]},
@@ -281,7 +349,13 @@ class MedHireService:
         )
         privacy = {
             k: values[k]
-            for k in ("visibility", "allowCV", "allowContact", "emailAlerts")
+            for k in (
+                "visibility",
+                "allowCV",
+                "allowContact",
+                "emailAlerts",
+                "publicPreview",
+            )
         }
         if any(previous.get(k) != v for k, v in privacy.items()):
             self.db.consents.insert_one(
@@ -292,6 +366,7 @@ class MedHireService:
                     "createdAt": now(),
                 }
             )
+        loyalty.sync(self.db, user)
         return encode(self.db.candidates.find_one({"userId": user["_id"]}))
 
     def participant(self, id, user):
@@ -346,6 +421,11 @@ class MedHireService:
                 "name": "Profil anonyme",
                 "anonymous": True,
                 "hasCV": False,
+                "experience": "Débutant (0–2 ans)"
+                if profile.get("experienceYears", 0) < 3
+                else "Intermédiaire (3–5 ans)"
+                if profile.get("experienceYears", 0) <= 5
+                else "Expérimenté (plus de 5 ans)",
                 "skills": [],
                 "reviews": {"average": None, "count": 0},
             }
@@ -594,6 +674,44 @@ def register_routes(app, svc):
     s = svc.s
     db = svc.db
 
+    @router.get("/api/geography")
+    def geography():
+        return {"wilayas": GEOGRAPHY}
+
+    @router.get("/api/my/loyalty")
+    def my_loyalty(user=Depends(s.current_user)):
+        return loyalty.dashboard(db, user)
+
+    @router.post("/api/my/premium")
+    def premium(user=Depends(s.current_user)):
+        s.require_verified(user)
+        return loyalty.activate_premium(db, user)
+
+    @router.get("/api/establishments/search")
+    def directory(
+        q: str = Query("", max_length=120),
+        location: str = "",
+        user=Depends(s.current_user),
+    ):
+        query = {"approved": True}
+        if q:
+            query["name"] = {"$regex": re.escape(q), "$options": "i"}
+        if location:
+            query["location"] = location
+        rows = []
+        for est in db.establishments.find(query).sort("name", 1).limit(30):
+            if db.users.find_one({"_id": est["userId"], "disabled": {"$ne": True}}):
+                rows.append(
+                    {
+                        "id": str(est["_id"]),
+                        **{
+                            k: est[k]
+                            for k in ("name", "location", "commune", "address")
+                        },
+                    }
+                )
+        return {"items": rows}
+
     @router.get("/api/catalog")
     def catalog():
         return {"items": svc.catalog()}
@@ -663,6 +781,12 @@ def register_routes(app, svc):
             svc.establishment(user)
             if record.get("moderated"):
                 raise HTTPException(403, "Offre clôturée par la modération")
+        if data.status == "OPEN":
+            loyalty.reserve_publication(db, user, oid)
+            if not record.get("publishedAt"):
+                db.joboffers.update_one(
+                    {"_id": oid}, {"$set": {"publishedAt": now(), "postedDate": now()}}
+                )
         db.joboffers.update_one(
             {"_id": oid}, {"$set": {"status": data.status, "updatedAt": now()}}
         )
@@ -691,13 +815,21 @@ def register_routes(app, svc):
         svc.row(data.establishmentId, "establishment")
         db.establishments.update_one(
             {"userId": user["_id"]},
-            {"$set": {**data.model_dump(), "approved": False, "updatedAt": now()}},
+            {
+                "$set": {
+                    **data.model_dump(),
+                    "approved": False,
+                    "validationStatus": "IN_REVIEW",
+                    "updatedAt": now(),
+                }
+            },
             upsert=True,
         )
         db.joboffers.update_many(
-            {"recruiterId": user["_id"]},
+            {"recruiterId": user["_id"], "status": "OPEN"},
             {"$set": {"status": "SUSPENDED", "updatedAt": now()}},
         )
+        loyalty.sync(db, user)
         return encode(db.establishments.find_one({"userId": user["_id"]}))
 
     @router.put("/api/candidates/{id}")
@@ -729,6 +861,71 @@ def register_routes(app, svc):
             minimumExperience,
             availableBefore,
         )
+
+    @router.get("/api/candidates/preview")
+    def public_candidates(
+        page: int = Query(1, ge=1), pageSize: int = Query(12, ge=1, le=30)
+    ):
+        grouped = list(
+            db.candidates.aggregate(
+                [
+                    {
+                        "$match": {
+                            "publicPreview": True,
+                            "visibility": {"$in": ["ANONYMOUS", "VERIFIED"]},
+                        }
+                    },
+                    {
+                        "$lookup": {
+                            "from": "users",
+                            "localField": "userId",
+                            "foreignField": "_id",
+                            "as": "owner",
+                        }
+                    },
+                    {"$match": {"owner": {"$elemMatch": {"disabled": {"$ne": True}}}}},
+                    {
+                        "$facet": {
+                            "rows": [
+                                {"$sort": {"createdAt": -1, "_id": -1}},
+                                {"$skip": (page - 1) * pageSize},
+                                {"$limit": pageSize},
+                            ],
+                            "count": [{"$count": "total"}],
+                        }
+                    },
+                ]
+            )
+        )[0]
+        items = []
+        for index, profile in enumerate(grouped["rows"]):
+            specialty = db.catalog.find_one(
+                {"id": profile.get("specialtyId"), "active": True}
+            )
+            years = profile.get("experienceYears", 0)
+            items.append(
+                {
+                    "id": "preview-" + str((page - 1) * pageSize + index),
+                    "userId": "",
+                    "name": "Profil anonyme",
+                    "title": profile.get("title", "Professionnel de santé"),
+                    "location": "Algérie",
+                    "experience": "Débutant (0–2 ans)"
+                    if years < 3
+                    else "Intermédiaire (3–5 ans)"
+                    if years <= 5
+                    else "Expérimenté (plus de 5 ans)",
+                    "skills": [specialty["label"]] if specialty else [],
+                    "availability": "Aperçu public autorisé",
+                    "anonymous": True,
+                }
+            )
+        return {
+            "items": items,
+            "total": grouped["count"][0]["total"] if grouped["count"] else 0,
+            "page": page,
+            "pageSize": pageSize,
+        }
 
     @router.get("/api/candidates/{id}")
     def detail(id: str, user=Depends(s.current_user)):
@@ -934,6 +1131,7 @@ def register_routes(app, svc):
             {"_id": record["_id"]},
             {"$set": {"status": "CONTESTED", "dispute": data.reason}},
         )
+        loyalty.revoke(db, record["authorId"], "review:" + id, loyalty.REVIEW_POINTS)
         svc.audit(user, "review.dispute", id)
         return {"ok": True}
 
@@ -1080,13 +1278,20 @@ def register_routes(app, svc):
         target = s.identifier(id)
         if not db.establishments.update_one(
             {"userId": target},
-            {"$set": {"approved": data.approved, "verifiedAt": now()}},
+            {
+                "$set": {
+                    "approved": data.approved,
+                    "validationStatus": "VALIDATED" if data.approved else "TO_VALIDATE",
+                    "verifiedAt": now(),
+                }
+            },
         ).matched_count:
             raise HTTPException(404, "Établissement introuvable")
         if not data.approved:
             db.joboffers.update_many(
                 {"recruiterId": target}, {"$set": {"status": "SUSPENDED"}}
             )
+        loyalty.sync(db, db.users.find_one({"_id": target}))
         svc.audit(user, "establishment.approval", id, approved=data.approved)
         svc.send(
             target,
@@ -1155,6 +1360,10 @@ def register_routes(app, svc):
             qualificationIds=data.qualificationIds,
             evidence=data.evidence,
         )
+        db.candidates.update_one(
+            {"userId": s.identifier(id)}, {"$set": {"profileValidated": True}}
+        )
+        loyalty.sync(db, db.users.find_one({"_id": s.identifier(id)}))
         return {"ok": True}
 
     @router.patch("/api/admin/reviews/{id}")
@@ -1177,6 +1386,18 @@ def register_routes(app, svc):
         db.reports.update_many(
             {"reviewId": record["_id"]}, {"$set": {"state": "RESOLVED"}}
         )
+        if data.status == "APPROVED":
+            loyalty.award(
+                db,
+                record["authorId"],
+                "review:" + id,
+                loyalty.REVIEW_POINTS,
+                "Avis professionnel approuvé",
+            )
+        else:
+            loyalty.revoke(
+                db, record["authorId"], "review:" + id, loyalty.REVIEW_POINTS
+            )
         svc.audit(user, "review.moderation", id, status=data.status, reason=data.reason)
         return {"ok": True}
 

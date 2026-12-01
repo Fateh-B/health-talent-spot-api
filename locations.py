@@ -1,60 +1,33 @@
-WILAYAS = (
-    "Adrar",
-    "Chlef",
-    "Laghouat",
-    "Oum El Bouaghi",
-    "Batna",
-    "Béjaïa",
-    "Biskra",
-    "Béchar",
-    "Blida",
-    "Bouira",
-    "Tamanrasset",
-    "Tébessa",
-    "Tlemcen",
-    "Tiaret",
-    "Tizi Ouzou",
-    "Alger",
-    "Djelfa",
-    "Jijel",
-    "Sétif",
-    "Saïda",
-    "Skikda",
-    "Sidi Bel Abbès",
-    "Annaba",
-    "Guelma",
-    "Constantine",
-    "Médéa",
-    "Mostaganem",
-    "M’Sila",
-    "Mascara",
-    "Ouargla",
-    "Oran",
-    "El Bayadh",
-    "Illizi",
-    "Bordj Bou Arréridj",
-    "Boumerdès",
-    "El Tarf",
-    "Tindouf",
-    "Tissemsilt",
-    "El Oued",
-    "Khenchela",
-    "Souk Ahras",
-    "Tipaza",
-    "Mila",
-    "Aïn Defla",
-    "Naâma",
-    "Aïn Témouchent",
-    "Ghardaïa",
-    "Relizane",
-    "Timimoun",
-    "Bordj Badji Mokhtar",
-    "Ouled Djellal",
-    "Béni Abbès",
-    "In Salah",
-    "In Guezzam",
-    "Touggourt",
-    "Djanet",
-    "El M’Ghair",
-    "El Meniaa",
-)
+"""Référentiel géographique local, versionné et attribué dans docs/GEOGRAPHY.md."""
+
+import json
+from pathlib import Path
+from catalog import normalized
+
+GEOGRAPHY = json.loads(Path(__file__).with_name("geography.json").read_text())[
+    "wilayas"
+]
+WILAYAS = [w["name"] for w in GEOGRAPHY]
+
+
+def canonical_commune(location, commune, required=False):
+    if not commune and not required:
+        return ""
+    row = next(
+        (w for w in GEOGRAPHY if normalized(w["name"]) == normalized(location)), None
+    )
+    found = (
+        next(
+            (
+                c["name"]
+                for c in row["communes"]
+                if normalized(c["name"]) == normalized(commune)
+            ),
+            None,
+        )
+        if row
+        else None
+    )
+    if not found:
+        raise ValueError("Sélectionnez une commune de la wilaya choisie")
+    return found

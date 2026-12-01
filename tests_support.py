@@ -13,6 +13,26 @@ PROFILE = {
     "contracts": ["CDI"],
     "visibility": "PRIVATE",
     "qualificationIds": [],
+    "phone": "0555000001",
+    "about": "Profil fictif de démonstration professionnelle.",
+    "education": "Formation professionnelle fictive validée.",
+    "salaryExpectation": 50000,
+    "availability": "Disponible",
+    "experience": "Trois ans",
+    "professionalExperiences": [
+        {
+            "position": "Vendeur",
+            "company": "Établissement fictif",
+            "location": "Alger",
+            "commune": "Kouba",
+            "address": "10 rue fictive",
+            "startDate": "2020-01-01",
+            "endDate": "2023-01-01",
+            "current": False,
+            "establishmentProfileId": "",
+            "description": "Accueil et conseil, gestion des stocks.",
+        }
+    ],
 }
 JOB = {
     "title": "Vendeur en pharmacie",
@@ -24,6 +44,9 @@ JOB = {
     "salary": 50000,
     "requiredSkills": "Accueil conseil gestion des stocks",
     "description": "Accueil et conseil en officine, gestion des commandes et des stocks au sein de notre équipe.",
+    "startDate": "2027-01-15",
+    "salaryPeriod": "MOIS",
+    "experienceLevel": "DEBUTANT",
 }
 ESTABLISHMENT = {
     "name": "Pharmacie Fictive",
@@ -33,6 +56,7 @@ ESTABLISHMENT = {
     "address": "10 rue fictive",
     "phone": "0555000000",
     "registrationNumber": "TEST-42",
+    "about": "Établissement fictif de démonstration de recrutement.",
 }
 
 

@@ -126,6 +126,7 @@ def test_deactivation_without_destructive_deletion(client, register):
 
 def test_pdf_upload_and_access_control(client, register):
     user = register()
+    assert client.put("/api/candidates/" + user["id"], json=PROFILE).status_code == 200
     assert (
         client.post(
             "/api/my/cv", files={"file": ("cv.html", b"<script>", "application/pdf")}

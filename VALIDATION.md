@@ -1,3 +1,5 @@
+> Ce bilan décrit la livraison initiale. Voir [la révision suivant les retours utilisateur](docs/REVISION_2026-12-01.md) pour le comportement actuel et les nouveaux tests.
+
 # MedHire V3 — bilan de validation du 1 décembre 2026
 
 Version développée et testée localement. Aucune mise en production.

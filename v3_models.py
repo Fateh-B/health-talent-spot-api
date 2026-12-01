@@ -1,17 +1,55 @@
 from typing import Annotated, Literal
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from catalog import normalized
-from locations import WILAYAS
+from locations import WILAYAS, canonical_commune
+import unicodedata
+from datetime import date
 
 Short = Annotated[str, Field(min_length=1, max_length=120)]
 Ids = Annotated[list[Short], Field(max_length=60)]
-Contract = Literal[
-    "CDI", "CDD", "REMPLACEMENT_PONCTUEL", "TEMPS_PARTIEL", "VACATION", "STAGE"
-]
+Contract = Literal["CDI", "CDD", "REMPLACEMENT_PONCTUEL", "STAGE"]
+
+
+def professional_text(value):
+    if isinstance(value, str):
+        if any(
+            (
+                unicodedata.category(c).startswith("L")
+                and "LATIN" not in unicodedata.name(c, "")
+            )
+            or "ARABIC" in unicodedata.name(c, "")
+            or unicodedata.category(c) == "Cf"
+            or (unicodedata.category(c) == "Cc" and c not in "\n\r\t")
+            for c in value
+        ):
+            raise ValueError(
+                "Veuillez saisir les informations professionnelles en caractères latins (français)"
+            )
+        return value.strip()
+    if isinstance(value, dict):
+        return {k: professional_text(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [professional_text(v) for v in value]
+    return value
 
 
 class Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def latin_information(cls, values):
+        return professional_text(values)
+
+    @model_validator(mode="after")
+    def commune_in_wilaya(self):
+        if hasattr(self, "commune") and hasattr(self, "location"):
+            self.commune = canonical_commune(
+                self.location,
+                self.commune,
+                type(self).__name__ in ("Establishment", "Job", "Experience"),
+            )
+        return self
 
     @field_validator("location", check_fields=False)
     @classmethod
@@ -30,10 +68,35 @@ class Model(BaseModel):
 
 
 class Experience(Model):
-    position: str = Field(max_length=120)
-    company: str = Field(max_length=120)
-    period: str = Field(max_length=100)
-    description: str = Field(default="", max_length=1000)
+    position: str = Field(min_length=2, max_length=120)
+    company: str = Field(min_length=2, max_length=120)
+    location: str = Field(min_length=2, max_length=100)
+    commune: str = Field(min_length=2, max_length=100)
+    address: str = Field(min_length=5, max_length=300)
+    establishmentProfileId: str = Field(default="", max_length=24)
+    startDate: str
+    endDate: str = ""
+    current: bool = False
+    period: str = Field(default="", max_length=100)
+    description: str = Field(min_length=10, max_length=1000)
+
+    @model_validator(mode="after")
+    def dates(self):
+        start = date.fromisoformat(self.startDate)
+        if start > date.today():
+            raise ValueError("La date de début d’expérience ne peut être future")
+        if self.current:
+            self.endDate = ""
+        elif (
+            not self.endDate
+            or date.fromisoformat(self.endDate) < start
+            or date.fromisoformat(self.endDate) > date.today()
+        ):
+            raise ValueError("Dates de l’expérience invalides")
+        self.period = (
+            self.startDate + " — " + ("À ce jour" if self.current else self.endDate)
+        )
+        return self
 
 
 class Profile(Model):
@@ -44,25 +107,40 @@ class Profile(Model):
     qualificationIds: Ids = []
     location: str = Field(min_length=2, max_length=100)
     commune: str = Field(default="", max_length=100)
-    mobileWilayas: list[Short] = Field(default=[], max_length=58)
+    mobileWilayas: list[Short] = Field(default=[], max_length=69)
     nationalMobility: bool = False
     experienceYears: float = Field(default=0, ge=0, le=70)
-    experience: str = Field(default="", max_length=120)
-    availability: str = Field(default="", max_length=120)
-    availableFrom: str = Field(default="", max_length=10)
+    experience: str = Field(min_length=2, max_length=120)
+    availability: str = Field(min_length=2, max_length=120)
+    availableFrom: str = Field(min_length=10, max_length=10)
     contracts: list[Contract] = Field(default=[], max_length=6)
-    salaryExpectation: int | None = Field(default=None, ge=0, le=10000000)
-    phone: str = Field(default="", max_length=30)
-    about: str = Field(default="", max_length=4000)
+    salaryExpectation: int = Field(gt=0, le=10000000)
+    phone: str = Field(min_length=8, max_length=30)
+    about: str = Field(min_length=10, max_length=4000)
     skills: Ids = []
-    education: str = Field(default="", max_length=2000)
+    education: str = Field(min_length=10, max_length=2000)
     languages: str = Field(default="", max_length=200)
     professionalExperiences: list[Experience] = Field(default=[], max_length=20)
     visibility: Literal["PRIVATE", "ANONYMOUS", "VERIFIED"] = "PRIVATE"
+    publicPreview: bool = False
     allowCV: bool = False
     allowContact: bool = False
     emailAlerts: bool = False
     country: Literal["DZ"] = "DZ"
+
+    @model_validator(mode="after")
+    def complete(self):
+        if self.publicPreview and self.visibility == "PRIVATE":
+            raise ValueError(
+                "Un profil privé ne peut pas avoir d’aperçu public ; choisissez une visibilité anonyme ou identifiée si vous souhaitez cet aperçu"
+            )
+        if not self.establishmentIds or not self.contracts or not self.skills:
+            raise ValueError(
+                "Renseignez les établissements recherchés, contrats et compétences"
+            )
+        if self.experienceYears > 0 and not self.professionalExperiences:
+            raise ValueError("Ajoutez au moins une expérience professionnelle")
+        return self
 
     @field_validator("availableFrom")
     @classmethod
@@ -89,7 +167,7 @@ class Establishment(Model):
     address: str = Field(min_length=5, max_length=300)
     phone: str = Field(min_length=8, max_length=30)
     registrationNumber: str = Field(min_length=3, max_length=100)
-    about: str = Field(default="", max_length=4000)
+    about: str = Field(min_length=10, max_length=4000)
     country: Literal["DZ"] = "DZ"
 
 
@@ -103,12 +181,12 @@ class Job(Model):
     commune: str = Field(min_length=2, max_length=100)
     contractType: Contract
     salary: int = Field(gt=0, le=10000000)
-    salaryPeriod: Literal["MOIS", "JOUR", "HEURE"] = "MOIS"
-    experienceLevel: Literal["DEBUTANT", "INTERMEDIAIRE", "EXPERIMENTE"] = "DEBUTANT"
+    salaryPeriod: Literal["MOIS", "JOUR", "HEURE", "NUIT"]
+    experienceLevel: Literal["DEBUTANT", "INTERMEDIAIRE", "EXPERIMENTE"]
     minimumExperience: float = Field(default=0, ge=0, le=70)
-    startDate: str = Field(default="", max_length=10)
+    startDate: str = Field(min_length=10, max_length=10)
     description: str = Field(min_length=30, max_length=10000)
-    requiredSkills: str = Field(default="", max_length=3000)
+    requiredSkills: str = Field(min_length=5, max_length=3000)
     urgent: bool = False
     status: Literal["DRAFT", "OPEN"] = "OPEN"
     country: Literal["DZ"] = "DZ"
