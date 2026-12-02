@@ -1,6 +1,7 @@
 """Services V3 : catalogue, CVthèque privée, offres, emails, matching et avis autorisés."""
 
 import os
+import json
 import loyalty
 from locations import GEOGRAPHY
 import re
@@ -13,6 +14,7 @@ from matching import compare
 from email_delivery import enqueue
 from v3_models import (
     Erasure,
+    professional_text,
     Profile,
     Establishment,
     Job,
@@ -366,6 +368,7 @@ class MedHireService:
                     "createdAt": now(),
                 }
             )
+        self.db.profile_drafts.delete_one({"_id": user["_id"]})
         loyalty.sync(self.db, user)
         return encode(self.db.candidates.find_one({"userId": user["_id"]}))
 
@@ -425,12 +428,25 @@ class MedHireService:
                 if profile.get("experienceYears", 0) < 3
                 else "Intermédiaire (3–5 ans)"
                 if profile.get("experienceYears", 0) <= 5
-                else "Expérimenté (plus de 5 ans)",
+                else "Expérimenté (+ 5 ans)",
                 "skills": [],
                 "reviews": {"average": None, "count": 0},
             }
+        # Legacy profile+CV agreements remain valid; new profile-only agreements
+        # never grant file access. An independently opted-in CV remains separate.
+        cv_grant = bool(
+            self.db.applications.find_one(
+                {
+                    "candidateId": profile["userId"],
+                    "recruiterId": user["_id"],
+                    "consentToShare": True,
+                    "status": {"$ne": "RETIREE"},
+                    "consentScope": {"$ne": "PROFILE_ONLY"},
+                }
+            )
+        )
         result["hasCV"] = bool(profile.get("hasCV")) and (
-            grant or profile.get("allowCV", False)
+            cv_grant or (visibility == "VERIFIED" and profile.get("allowCV", False))
         )
         if not grant and not profile.get("allowContact"):
             result.pop("phone", None)
@@ -510,7 +526,7 @@ class MedHireService:
         self.s.require_verified(user)
         if not data.consentToShare:
             raise HTTPException(
-                422, "Votre accord de transmission du profil et du CV est nécessaire"
+                422, "Votre accord de transmission du profil est nécessaire"
             )
         job = self.db.joboffers.find_one(
             {"_id": self.s.identifier(id), "status": "OPEN", "moderated": {"$ne": True}}
@@ -530,6 +546,7 @@ class MedHireService:
             "jobId": job["_id"],
             "message": data.message,
             "consentToShare": True,
+            "consentScope": "PROFILE_ONLY",
             "status": "ENVOYEE",
             "createdAt": now(),
             "updatedAt": now(),
@@ -544,7 +561,8 @@ class MedHireService:
             {
                 "userId": user["_id"],
                 "applicationId": record["_id"],
-                "purpose": "Transmission du profil et du CV à cet établissement",
+                "purpose": "Transmission du profil à cet établissement ; échanges par email ou téléphone selon les coordonnées communiquées",
+                "scope": "PROFILE_ONLY",
                 "createdAt": now(),
             }
         )
@@ -685,7 +703,9 @@ def register_routes(app, svc):
     @router.post("/api/my/premium")
     def premium(user=Depends(s.current_user)):
         s.require_verified(user)
-        return loyalty.activate_premium(db, user)
+        raise HTTPException(
+            410, "L’offre CV Premium n’est plus disponible. Aucun point n’a été débité."
+        )
 
     @router.get("/api/establishments/search")
     def directory(
@@ -794,11 +814,70 @@ def register_routes(app, svc):
             svc.job_alerts(db.joboffers.find_one({"_id": oid}))
         return {"ok": True}
 
+    @router.put("/api/my/profile/draft")
+    def save_profile_draft(data: dict, user=Depends(s.current_user)):
+        if user["role"] not in ("CANDIDATE", "RECRUITER"):
+            raise HTTPException(403, "Profil professionnel requis")
+        model = Establishment if user["role"] == "RECRUITER" else Profile
+        if set(data) - set(model.model_fields):
+            raise HTTPException(422, "Champ de brouillon inconnu")
+        if len(json.dumps(data, ensure_ascii=False).encode()) > 50000:
+            raise HTTPException(413, "Brouillon limité à 50 Ko")
+        lists = {
+            "establishmentIds",
+            "qualificationIds",
+            "mobileWilayas",
+            "contracts",
+            "skills",
+            "professionalExperiences",
+        }
+        numbers = {"experienceYears", "salaryExpectation"}
+        booleans = {
+            "nationalMobility",
+            "publicPreview",
+            "allowCV",
+            "allowContact",
+            "emailAlerts",
+        }
+        for key, value in data.items():
+            if key in lists:
+                valid = isinstance(value, list) and len(value) <= 100
+                if valid and key == "professionalExperiences":
+                    valid = all(
+                        isinstance(row, dict)
+                        and all(isinstance(v, (str, bool)) for v in row.values())
+                        for row in value
+                    )
+                elif valid:
+                    valid = all(isinstance(v, str) for v in value)
+            elif key in numbers:
+                valid = value is None or (type(value) in (int, float))
+            elif key in booleans:
+                valid = isinstance(value, bool)
+            else:
+                valid = isinstance(value, str)
+            if not valid:
+                raise HTTPException(422, "Format de brouillon invalide : " + key)
+        try:
+            values = professional_text(data)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        db.profile_drafts.update_one(
+            {"_id": user["_id"]},
+            {"$set": {"data": values, "updatedAt": now()}},
+            upsert=True,
+        )
+        return {
+            "ok": True,
+            "message": "Brouillon enregistré. Il reste privé et ne modifie pas votre profil publié.",
+        }
+
     @router.get("/api/my/profile")
     def own_profile(user=Depends(s.current_user)):
         collection = db.establishments if user["role"] == "RECRUITER" else db.candidates
         doc = collection.find_one({"userId": user["_id"]})
-        return (
+        draft = db.profile_drafts.find_one({"_id": user["_id"]})
+        result = (
             encode(doc)
             if doc
             else {
@@ -809,6 +888,11 @@ def register_routes(app, svc):
                 "emailAlerts": False,
             }
         )
+
+        if draft:
+            result["draftData"] = draft["data"]
+            result["draftSavedAt"] = encode(draft["updatedAt"])
+        return result
 
     @router.put("/api/my/establishment")
     def establishment(data: Establishment, user=Depends(s.role_required("RECRUITER"))):
@@ -825,6 +909,7 @@ def register_routes(app, svc):
             },
             upsert=True,
         )
+        db.profile_drafts.delete_one({"_id": user["_id"]})
         db.joboffers.update_many(
             {"recruiterId": user["_id"], "status": "OPEN"},
             {"$set": {"status": "SUSPENDED", "updatedAt": now()}},
@@ -914,7 +999,7 @@ def register_routes(app, svc):
                     if years < 3
                     else "Intermédiaire (3–5 ans)"
                     if years <= 5
-                    else "Expérimenté (plus de 5 ans)",
+                    else "Expérimenté (+ 5 ans)",
                     "skills": [specialty["label"]] if specialty else [],
                     "availability": "Aperçu public autorisé",
                     "anonymous": True,
@@ -1230,6 +1315,7 @@ def register_routes(app, svc):
         )
         for collection in ("sessions", "tokens"):
             db[collection].delete_many({"userId": target})
+        db.profile_drafts.delete_one({"_id": target})
         svc.audit(user, "account.erasure", target, reason=data.reason)
         db.users.update_one(
             {"_id": target},

@@ -39,7 +39,7 @@ def test_required_fields_latin_and_experience_dates(client, register):
         ).status_code
         == 422
     )
-    for field in ("phone", "education", "about", "availableFrom", "salaryExpectation"):
+    for field in ("phone", "availableFrom", "salaryExpectation"):
         data = dict(PROFILE)
         data.pop(field)
         assert client.put(endpoint, json=data).status_code == 422, field
@@ -232,7 +232,7 @@ def test_referral_validated_conversion_only_once_and_profile_points(client, regi
     assert account(main.db, uid)["balance"] == 25
 
 
-def test_generated_cv_privacy_and_premium_debit(client, register):
+def test_legacy_cv_privacy_and_retired_premium(client, register):
     _, job = pharmacy(client, register)
     u = candidate(
         client, register, visibility="VERIFIED", allowCV=True, allowContact=False
@@ -245,12 +245,11 @@ def test_generated_cv_privacy_and_premium_debit(client, register):
         and "Accueil et conseil" in text
         and "candidate@example.test" in text
     )
-    assert client.post("/api/my/premium").status_code == 409
+    before = account(main.db, ObjectId(u["id"]))["balance"]
+    assert client.post("/api/my/premium").status_code == 410
     award(main.db, ObjectId(u["id"]), "test", 100, "Crédit de test")
-    assert client.post("/api/my/premium").status_code == 200
-    assert client.post("/api/my/premium").status_code == 409
-    premium = client.get("/api/candidates/" + u["id"] + "/cv")
-    assert b"0.02 0.43 0.65" in premium.content
+    assert client.post("/api/my/premium").status_code == 410
+    assert account(main.db, ObjectId(u["id"]))["balance"] == before + 100
     login_as(client, "pharmacie@example.test", "RECRUITER")
     allowed = client.get("/api/candidates/" + u["id"] + "/cv")
     assert allowed.status_code == 200
@@ -335,3 +334,78 @@ def test_annual_quota_resets_and_review_points_are_reversible(
     for _ in range(2):
         loyalty.revoke(main.db, uid, "review:fictif", 10)
     assert account(main.db, uid)["balance"] == 0
+
+
+def test_new_application_shares_profile_without_cv(client, register):
+    _, job = pharmacy(client, register)
+    user = candidate(client, register, visibility="PRIVATE", allowCV=False)
+    result = client.post(
+        "/api/jobs/" + job["id"] + "/apply",
+        json={"consentToShare": True, "message": "Candidature de test isolée"},
+    )
+    assert result.status_code == 201, result.text
+    application = main.db.applications.find_one({"candidateId": ObjectId(user["id"])})
+    assert application["consentScope"] == "PROFILE_ONLY"
+    consent = main.db.consents.find_one({"applicationId": application["_id"]})
+    assert consent["scope"] == "PROFILE_ONLY"
+    login_as(client, "pharmacie@example.test", "RECRUITER")
+    profile = client.get("/api/candidates/" + user["id"])
+    assert profile.status_code == 200 and profile.json()["name"] == PROFILE["name"]
+    assert not profile.json()["hasCV"]
+    assert client.get("/api/candidates/" + user["id"] + "/cv").status_code == 403
+
+
+def test_private_draft_preserves_canonical_profile_and_cannot_change_permissions(
+    client, register
+):
+    user = candidate(client, register, visibility="PRIVATE")
+    target = ObjectId(user["id"])
+    before = main.db.candidates.find_one({"userId": target})
+    assert (
+        client.put(
+            "/api/my/profile/draft",
+            json={"name": "Profil En Cours", "location": "", "visibility": "VERIFIED"},
+        ).status_code
+        == 200
+    )
+    assert main.db.candidates.find_one({"userId": target}) == before
+    own = client.get("/api/my/profile").json()
+    assert (
+        own["name"] == PROFILE["name"] and own["draftData"]["name"] == "Profil En Cours"
+    )
+    assert client.get("/api/candidates/preview").json()["total"] == 0
+    for payload in (
+        {"approved": True},
+        {"name": {"$ne": ""}},
+        {"skills": [{"evil": 1}]},
+    ):
+        assert client.put("/api/my/profile/draft", json=payload).status_code == 422
+    register(email="second@example.test")
+    assert "draftData" not in client.get("/api/my/profile").json()
+    login_as(client, "candidate@example.test", "CANDIDATE")
+    assert client.put("/api/candidates/" + user["id"], json=PROFILE).status_code == 200
+    assert main.db.profile_drafts.find_one({"_id": target}) is None
+
+
+def test_recruiter_can_save_incomplete_private_draft(client, register):
+    register("RECRUITER", "draft@example.test")
+    assert (
+        client.put(
+            "/api/my/profile/draft",
+            json={"name": "Pharmacie En Cours", "registrationNumber": ""},
+        ).status_code
+        == 200
+    )
+    own = client.get("/api/my/profile").json()
+    assert own["draftData"]["registrationNumber"] == ""
+    assert main.db.establishments.count_documents({}) == 0
+
+
+def test_removed_candidate_free_text_is_not_required(client, register):
+    user = register()
+    payload = {
+        k: v
+        for k, v in PROFILE.items()
+        if k not in ("about", "education", "availability")
+    }
+    assert client.put("/api/candidates/" + user["id"], json=payload).status_code == 200

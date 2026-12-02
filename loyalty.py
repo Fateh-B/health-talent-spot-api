@@ -78,8 +78,6 @@ def sync(db, user):
                     "professionId",
                     "location",
                     "phone",
-                    "about",
-                    "education",
                     "skills",
                     "contracts",
                     "establishmentIds",

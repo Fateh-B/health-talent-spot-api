@@ -117,14 +117,14 @@ class Profile(Model):
     nationalMobility: bool = False
     experienceYears: float = Field(default=0, ge=0, le=70)
     experience: str = Field(min_length=2, max_length=120)
-    availability: str = Field(min_length=2, max_length=120)
+    availability: str = Field(default="", max_length=120)
     availableFrom: str = Field(min_length=10, max_length=10)
     contracts: list[Contract] = Field(default=[], max_length=6)
     salaryExpectation: int = Field(gt=0, le=10000000)
     phone: str = Field(min_length=8, max_length=30)
-    about: str = Field(min_length=10, max_length=4000)
+    about: str = Field(default="", max_length=4000)
     skills: Ids = []
-    education: str = Field(min_length=10, max_length=2000)
+    education: str = Field(default="", max_length=2000)
     languages: str = Field(default="", max_length=200)
     professionalExperiences: list[Experience] = Field(default=[], max_length=20)
     visibility: Literal["PRIVATE", "ANONYMOUS", "VERIFIED"] = "PRIVATE"
