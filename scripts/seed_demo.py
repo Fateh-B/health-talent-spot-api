@@ -156,6 +156,31 @@ for email, sector, profession, qualifications, title in [
         },
         upsert=True,
     )
+    # Repair only unchanged, explicitly fictitious seed offers in the guarded local
+    # demo databases. Never replace a date entered by the person testing the site.
+    demonstration_establishment = main.db.establishments.find_one(
+        {
+            "userId": u["_id"],
+            "name": "Pharmacie Fictive" if sector == "OFFICINE" else "Clinique Fictive",
+        }
+    )
+    if demonstration_establishment:
+        main.db.joboffers.update_one(
+            {
+                "recruiterId": u["_id"],
+                "title": title,
+                "description": JOB["description"],
+                "salary": JOB["salary"],
+                "professionId": profession,
+                "establishmentId": sector,
+                "$or": [
+                    {"startDate": {"$exists": False}},
+                    {"startDate": None},
+                    {"startDate": ""},
+                ],
+            },
+            {"$set": {"startDate": JOB["startDate"]}},
+        )
     if not main.db.joboffers.find_one({"recruiterId": u["_id"], "title": title}):
         main.v3_service.save_job(
             Job(
