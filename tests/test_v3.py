@@ -583,6 +583,12 @@ def test_account_erasure_requires_request_and_admin(client, register):
     )
     assert "passwordHash" not in user
     assert main.db.files.find_one({"userId": ObjectId(u["id"])})["content"] == b""
+    assert main.db.diplomas.find_one({"userId": ObjectId(u["id"])})["content"] == b""
+    erased_profile = main.db.candidates.find_one({"userId": ObjectId(u["id"])})
+    assert not any(
+        key in erased_profile
+        for key in ("birthName", "givenNames", "gender", "diplomaIds")
+    )
     assert (
         main.db.candidates.find_one({"userId": ObjectId(u["id"])})["visibility"]
         == "PRIVATE"

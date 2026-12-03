@@ -1,3 +1,5 @@
+> Validation du 3 décembre 2026 : voir [docs/REVISION_2026-12-03.md](docs/REVISION_2026-12-03.md) pour la finalisation des champs d’identité, des justificatifs et les tests.
+
 # MedHire V3 — API de recrutement santé
 
 Branche de travail : **develop/medhire-v3**, issue de **maintenance/officine-v2-clean**.

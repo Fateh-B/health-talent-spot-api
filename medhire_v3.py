@@ -108,7 +108,8 @@ class MedHireService:
                     422, "Profession incompatible avec cet établissement"
                 )
         for id in values.get("qualificationIds", []):
-            self.row(id, "qualification")
+            if id != "OTHER":
+                self.row(id, "qualification")
         return profession
 
     def establishment(self, user, approved=True):
@@ -302,6 +303,22 @@ class MedHireService:
 
     def save_profile(self, data, user):
         values = data.model_dump()
+        documents = list(
+            self.db.diplomas.find(
+                {
+                    "_id": {"$in": [self.s.identifier(x) for x in data.diplomaIds]},
+                    "userId": user["_id"],
+                    "content": {"$ne": b""},
+                }
+            )
+        )
+        if len(documents) != len(set(data.diplomaIds)) or not set(
+            data.qualificationIds
+        ).issubset({q for d in documents for q in d["qualificationIds"]}):
+            raise HTTPException(
+                422,
+                "Joignez un justificatif PDF pour chaque diplôme ou autorisation sélectionné",
+            )
         profession = self.validate(values)
         for exp in values["professionalExperiences"]:
             if exp["establishmentProfileId"]:
@@ -328,11 +345,30 @@ class MedHireService:
         values["updatedAt"] = now()
         previous = self.db.candidates.find_one({"userId": user["_id"]}) or {}
         identity_changed = any(
-            previous.get(k) != values[k] for k in ("name", "professionId")
-        )
-        values["profileValidated"] = bool(previous.get("profileValidated")) and not any(
             previous.get(k) != values[k]
-            for k in ("name", "professionId", "education", "qualificationIds")
+            for k in (
+                "name",
+                "birthName",
+                "givenNames",
+                "usageName",
+                "professionId",
+                "diplomaIds",
+                "otherQualification",
+            )
+        )
+        values["profileValidated"] = (
+            bool(previous.get("profileValidated"))
+            and not identity_changed
+            and not any(
+                previous.get(k) != values[k]
+                for k in (
+                    "name",
+                    "professionId",
+                    "qualificationIds",
+                    "otherQualification",
+                    "diplomaIds",
+                )
+            )
         )
         verified = (
             set()
@@ -397,6 +433,14 @@ class MedHireService:
         result = encode(profile)
         if user["_id"] == profile["userId"] or user["role"] == "ADMIN":
             return {**result, "reviews": self.review_summary(profile["userId"])}
+        for private_key in (
+            "birthName",
+            "usageName",
+            "givenNames",
+            "gender",
+            "diplomaIds",
+        ):
+            result.pop(private_key, None)
         self.establishment(user)
         visibility = profile.get("visibility", "PRIVATE")
         if not grant and visibility == "PRIVATE":
@@ -814,6 +858,31 @@ def register_routes(app, svc):
             svc.job_alerts(db.joboffers.find_one({"_id": oid}))
         return {"ok": True}
 
+    @router.post("/api/my/profile/hide")
+    def hide_profile(user=Depends(s.role_required("CANDIDATE"))):
+        privacy = {
+            "visibility": "PRIVATE",
+            "publicPreview": False,
+            "allowCV": False,
+            "allowContact": False,
+        }
+        db.candidates.update_one(
+            {"userId": user["_id"]}, {"$set": {**privacy, "updatedAt": now()}}
+        )
+        db.profile_drafts.update_one(
+            {"_id": user["_id"]},
+            {"$set": {"data." + key: value for key, value in privacy.items()}},
+        )
+        db.consents.insert_one(
+            {
+                "userId": user["_id"],
+                "settings": privacy,
+                "version": "v3-privacy",
+                "createdAt": now(),
+            }
+        )
+        return {"ok": True}
+
     @router.put("/api/my/profile/draft")
     def save_profile_draft(data: dict, user=Depends(s.current_user)):
         if user["role"] not in ("CANDIDATE", "RECRUITER"):
@@ -829,6 +898,7 @@ def register_routes(app, svc):
             "mobileWilayas",
             "contracts",
             "skills",
+            "diplomaIds",
             "professionalExperiences",
         }
         numbers = {"experienceYears", "salaryExpectation"}
@@ -1315,6 +1385,23 @@ def register_routes(app, svc):
         )
         for collection in ("sessions", "tokens"):
             db[collection].delete_many({"userId": target})
+        db.diplomas.update_many({"userId": target}, {"$set": {"content": b""}})
+        db.candidates.update_one(
+            {"userId": target},
+            {
+                "$unset": {
+                    k: ""
+                    for k in (
+                        "birthName",
+                        "usageName",
+                        "givenNames",
+                        "gender",
+                        "otherQualification",
+                        "diplomaIds",
+                    )
+                }
+            },
+        )
         db.profile_drafts.delete_one({"_id": target})
         svc.audit(user, "account.erasure", target, reason=data.reason)
         db.users.update_one(
@@ -1435,6 +1522,21 @@ def register_routes(app, svc):
             raise HTTPException(
                 422, "Seules les qualifications déclarées peuvent être vérifiées"
             )
+        docs = list(
+            db.diplomas.find(
+                {
+                    "_id": {
+                        "$in": [s.identifier(x) for x in profile.get("diplomaIds", [])]
+                    },
+                    "userId": profile["userId"],
+                    "content": {"$ne": b""},
+                }
+            )
+        )
+        if not docs or not set(data.qualificationIds).issubset(
+            {q for d in docs for q in d["qualificationIds"]}
+        ):
+            raise HTTPException(422, "Justificatifs manquants pour cette vérification")
         db.candidates.update_one(
             {"_id": profile["_id"]},
             {"$set": {"verifiedQualificationIds": data.qualificationIds}},
@@ -1447,7 +1549,14 @@ def register_routes(app, svc):
             evidence=data.evidence,
         )
         db.candidates.update_one(
-            {"userId": s.identifier(id)}, {"$set": {"profileValidated": True}}
+            {"userId": s.identifier(id)},
+            {
+                "$set": {
+                    "profileValidated": bool(data.qualificationIds)
+                    and set(data.qualificationIds)
+                    == set(profile.get("qualificationIds", []))
+                }
+            },
         )
         loyalty.sync(db, db.users.find_one({"_id": s.identifier(id)}))
         return {"ok": True}

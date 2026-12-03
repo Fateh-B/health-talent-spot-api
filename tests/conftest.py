@@ -55,6 +55,23 @@ def register(client):
             main.db.users.update_one(
                 {"email": email}, {"$set": {"emailVerified": True}}
             )
+        if role == "CANDIDATE":
+            from bson import ObjectId
+            from cv_pdf import generate
+            from tests_support import PROFILE
+
+            doc = main.db.diplomas.insert_one(
+                {
+                    "userId": ObjectId(data["user"]["id"]),
+                    "qualificationIds": ["OTHER"]
+                    + [
+                        row["id"]
+                        for row in main.db.catalog.find({"kind": "qualification"})
+                    ],
+                    "content": generate({"name": "JUSTIFICATIF FICTIF"}, {}),
+                }
+            ).inserted_id
+            PROFILE["diplomaIds"] = [str(doc)]
         return data["user"]
 
     return create

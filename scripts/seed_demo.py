@@ -19,6 +19,11 @@ import main  # noqa: E402 — après les garde-fous de la base fictive
 from v3_models import Profile, Establishment, Job  # noqa: E402
 
 PROFILE = {
+    "birthName": "Fictive",
+    "givenNames": "Amel",
+    "gender": "FEMME",
+    "otherQualification": "Formation fictive",
+    "diplomaIds": [],
     "name": "Candidat Fictif",
     "professionId": "vendeur-pharmacie",
     "establishmentIds": ["OFFICINE"],
@@ -29,7 +34,7 @@ PROFILE = {
     "availableFrom": "2026-01-01",
     "contracts": ["CDI"],
     "visibility": "PRIVATE",
-    "qualificationIds": [],
+    "qualificationIds": ["OTHER"],
     "phone": "0555000001",
     "about": "Profil fictif de démonstration professionnelle.",
     "education": "Formation professionnelle fictive validée.",
@@ -99,6 +104,16 @@ for email, role, name in [
     )
 c = main.db.users.find_one({"email": "candidat@example.test"})
 if not main.db.candidates.find_one({"userId": c["_id"]}):
+    from cv_pdf import generate
+
+    document = main.db.diplomas.insert_one(
+        {
+            "userId": c["_id"],
+            "qualificationIds": ["OTHER"],
+            "content": generate({"name": "JUSTIFICATIF FICTIF — démonstration"}, {}),
+        }
+    ).inserted_id
+    PROFILE["diplomaIds"] = [str(document)]
     main.v3_service.save_profile(
         Profile(
             **{

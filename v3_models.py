@@ -105,8 +105,24 @@ class Experience(Model):
         return self
 
 
+def capitalize_names(value):
+    return " ".join(word[:1].upper() + word[1:] for word in value.split())
+
+
 class Profile(Model):
-    name: str = Field(min_length=2, max_length=120)
+    birthName: str = Field(min_length=1, max_length=80)
+    usageName: str = Field(default="", max_length=80)
+    givenNames: str = Field(min_length=1, max_length=80)
+    gender: Literal["HOMME", "FEMME"]
+    otherQualification: str = Field(default="", max_length=200)
+    diplomaIds: list[str] = Field(min_length=1, max_length=20)
+
+    @field_validator("birthName", "usageName", "givenNames")
+    @classmethod
+    def capitalized_names(cls, value):
+        return capitalize_names(value)
+
+    name: str = Field(default="Profil", min_length=2, max_length=120)
     professionId: Short
     specialtyId: str = Field(default="", max_length=120)
     establishmentIds: Ids = []
@@ -136,6 +152,20 @@ class Profile(Model):
 
     @model_validator(mode="after")
     def complete(self):
+        self.name = f"{self.givenNames} {self.usageName or self.birthName}"
+        if len(self.name) > 120:
+            raise ValueError(
+                "Le nom d’affichage doit contenir au maximum 120 caractères"
+            )
+        if not self.qualificationIds:
+            raise ValueError(
+                "Sélectionnez au moins un diplôme ou une autorisation, ou Autre"
+            )
+        if (
+            "OTHER" in self.qualificationIds
+            and len(self.otherQualification.strip()) < 2
+        ):
+            raise ValueError("Précisez le diplôme Autre")
         if self.publicPreview and self.visibility == "PRIVATE":
             raise ValueError(
                 "Un profil privé ne peut pas avoir d’aperçu public ; choisissez une visibilité anonyme ou identifiée si vous souhaitez cet aperçu"

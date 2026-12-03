@@ -21,7 +21,16 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 from contextlib import asynccontextmanager
 from bson import ObjectId
-from fastapi import FastAPI, HTTPException, Depends, Request, Response, UploadFile, File
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Depends,
+    Request,
+    Response,
+    UploadFile,
+    File,
+    Form,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from pymongo import MongoClient, ASCENDING
 from pymongo.errors import DuplicateKeyError
@@ -336,6 +345,7 @@ def ensure_indexes():
         ):
             raise RuntimeError("SMTP réel obligatoire hors environnement de test")
     db.files.create_index("userId", unique=True)
+    db.diplomas.create_index("userId")
     db.sessions.create_index("expiresAt", expireAfterSeconds=0)
     db.tokens.create_index("expiresAt", expireAfterSeconds=0)
     db.rate_limits.create_index("expiresAt", expireAfterSeconds=0)
@@ -682,19 +692,18 @@ def mark_notifications_read(user=Depends(current_user)):
     return {"ok": True}
 
 
-@app.post("/api/my/cv")
-def upload_cv(file: UploadFile = File(...), user=Depends(role_required("CANDIDATE"))):
+def read_safe_pdf(file):
     from io import BytesIO
     from pypdf import PdfReader
 
     content = file.file.read(2 * 1024 * 1024 + 1)
     if len(content) > 2 * 1024 * 1024:
-        raise HTTPException(413, "CV limité à 2 Mo")
+        raise HTTPException(413, "Document limité à 2 Mo")
     if file.content_type != "application/pdf" or not content.startswith(b"%PDF-"):
         raise HTTPException(422, "Un fichier PDF valide est requis")
     try:
         reader = PdfReader(BytesIO(content), strict=True)
-        if reader.is_encrypted or len(reader.pages) > 10:
+        if reader.is_encrypted or not 1 <= len(reader.pages) <= 10:
             raise ValueError("PDF non accepté")
         if ENVIRONMENT in ("staging", "production"):
             scan_pdf(content)
@@ -725,6 +734,81 @@ def upload_cv(file: UploadFile = File(...), user=Depends(role_required("CANDIDAT
         raise HTTPException(
             422, "PDF invalide, chiffré ou contenant des éléments actifs"
         )
+    return content
+
+
+@app.post("/api/my/diplomas", status_code=201)
+def upload_diploma(
+    qualificationId: str = Form(...),
+    file: UploadFile = File(...),
+    user=Depends(role_required("CANDIDATE")),
+):
+    if qualificationId != "OTHER":
+        v3_service.row(qualificationId, "qualification")
+    content = read_safe_pdf(file)
+    # Reserve a slot atomically, including documents uploaded before this counter existed.
+    db.users.update_one(
+        {"_id": user["_id"], "diplomaCount": {"$exists": False}},
+        {
+            "$set": {
+                "diplomaCount": db.diplomas.count_documents({"userId": user["_id"]})
+            }
+        },
+    )
+    reserved = db.users.update_one(
+        {"_id": user["_id"], "diplomaCount": {"$lt": 20}}, {"$inc": {"diplomaCount": 1}}
+    )
+    if not reserved.modified_count:
+        raise HTTPException(
+            409,
+            "Limite de 20 justificatifs atteinte. Contactez l’administration pour remplacer un ancien document.",
+        )
+    doc = {
+        "userId": user["_id"],
+        "qualificationIds": [qualificationId],
+        "content": content,
+        "createdAt": utcnow(),
+    }
+    try:
+        doc["_id"] = db.diplomas.insert_one(doc).inserted_id
+    except Exception:
+        db.users.update_one({"_id": user["_id"]}, {"$inc": {"diplomaCount": -1}})
+        raise
+    return {"id": str(doc["_id"]), "qualificationIds": doc["qualificationIds"]}
+
+
+@app.get("/api/my/diplomas")
+def list_diplomas(user=Depends(role_required("CANDIDATE"))):
+    return [
+        {"id": str(d["_id"]), "qualificationIds": d["qualificationIds"]}
+        for d in db.diplomas.find({"userId": user["_id"]}, {"content": 0})
+    ]
+
+
+@app.get("/api/diplomas/{document_id}")
+def download_diploma(document_id: str, user=Depends(current_user)):
+    query = {"_id": identifier(document_id)}
+    if user["role"] != "ADMIN":
+        query["userId"] = user["_id"]
+    doc = db.diplomas.find_one(query)
+    if not doc or not doc.get("content"):
+        raise HTTPException(404, "Justificatif introuvable")
+    if user["role"] == "ADMIN":
+        v3_service.audit(user, "diploma.read", document_id)
+    return Response(
+        bytes(doc["content"]),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'attachment; filename="justificatif.pdf"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.post("/api/my/cv")
+def upload_cv(file: UploadFile = File(...), user=Depends(role_required("CANDIDATE"))):
+    content = read_safe_pdf(file)
     db.files.update_one(
         {"userId": user["_id"]},
         {"$set": {"content": content, "updatedAt": utcnow()}},

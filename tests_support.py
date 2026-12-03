@@ -2,6 +2,11 @@ from bson import ObjectId
 import main
 
 PROFILE = {
+    "birthName": "Fictif",
+    "givenNames": "Candidat",
+    "gender": "HOMME",
+    "otherQualification": "Formation fictive",
+    "diplomaIds": [],
     "name": "Candidat Fictif",
     "professionId": "vendeur-pharmacie",
     "establishmentIds": ["OFFICINE"],
@@ -12,7 +17,7 @@ PROFILE = {
     "availableFrom": "2026-01-01",
     "contracts": ["CDI"],
     "visibility": "PRIVATE",
-    "qualificationIds": [],
+    "qualificationIds": ["OTHER"],
     "phone": "0555000001",
     "about": "Profil fictif de démonstration professionnelle.",
     "education": "Formation professionnelle fictive validée.",
@@ -67,6 +72,11 @@ def login_as(client, email, role):
     )
     assert r.status_code == 200, r.text
     client.headers["X-CSRF-Token"] = r.json()["csrfToken"]
+    if role == "CANDIDATE":
+        PROFILE["diplomaIds"] = [
+            str(d["_id"])
+            for d in main.db.diplomas.find({"userId": ObjectId(r.json()["user"]["id"])})
+        ]
     return r.json()["user"]
 
 
