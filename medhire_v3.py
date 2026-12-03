@@ -14,6 +14,7 @@ from matching import compare
 from email_delivery import enqueue
 from v3_models import (
     Erasure,
+    ContactInvitation,
     professional_text,
     Profile,
     Establishment,
@@ -52,6 +53,9 @@ class MedHireService:
         self.s = security
 
     def setup(self):
+        self.db.contact_invitations.create_index(
+            [("candidateId", 1), ("jobId", 1)], unique=True
+        )
         self.db.users.create_index("referralCode", unique=True, sparse=True)
         self.db.catalog.create_index("id", unique=True)
         self.db.catalog.create_index([("kind", 1), ("normalizedLabel", 1)], unique=True)
@@ -566,6 +570,116 @@ class MedHireService:
             "pageSize": page_size,
         }
 
+    def complete_job(self, job):
+        try:
+            data = Job.model_validate(
+                {
+                    **{k: v for k, v in job.items() if k in Job.model_fields},
+                    "status": "OPEN",
+                }
+            )
+        except ValueError:
+            raise HTTPException(
+                422,
+                "Complétez toutes les informations obligatoires de l’offre avant de la publier",
+            )
+        self.validate(data.model_dump())
+
+    def invite(self, candidate_id, data, user):
+        establishment = self.establishment(user)
+        target = self.s.identifier(candidate_id)
+        profile = self.db.candidates.find_one({"userId": target})
+        if not profile:
+            raise HTTPException(404, "Profil indisponible")
+        self.candidate_document(profile, user)  # checks active owner and visibility
+        if profile.get("visibility", "PRIVATE") == "PRIVATE":
+            raise HTTPException(404, "Profil indisponible")
+        if not self.db.users.find_one(
+            {
+                "_id": target,
+                "role": "CANDIDATE",
+                "emailVerified": True,
+                "disabled": {"$ne": True},
+            }
+        ):
+            raise HTTPException(
+                409,
+                "Ce candidat doit confirmer son adresse email avant de recevoir une invitation",
+            )
+        job = self.db.joboffers.find_one(
+            {
+                "_id": self.s.identifier(data.jobId),
+                "recruiterId": user["_id"],
+                "status": "OPEN",
+                "moderated": {"$ne": True},
+            }
+        )
+        if not job:
+            raise HTTPException(
+                422, "Sélectionnez une de vos offres publiées et disponibles"
+            )
+        self.complete_job(job)
+        if self.db.applications.find_one({"candidateId": target, "jobId": job["_id"]}):
+            raise HTTPException(409, "Ce candidat a déjà répondu à cette offre")
+        if self.db.contact_invitations.find_one(
+            {"candidateId": target, "jobId": job["_id"]}
+        ):
+            raise HTTPException(
+                409, "Une invitation existe déjà pour ce profil et cette offre"
+            )
+        counters = []
+        for kind, owner, limit in (
+            ("sender", user["_id"], 20),
+            ("recipient", target, 5),
+        ):
+            key = f"{kind}:{owner}:{now().date().isoformat()}"
+            self.db.invitation_limits.update_one(
+                {"_id": key}, {"$setOnInsert": {"count": 0}}, upsert=True
+            )
+            if not self.db.invitation_limits.update_one(
+                {"_id": key, "count": {"$lt": limit}}, {"$inc": {"count": 1}}
+            ).modified_count:
+                for reserved in counters:
+                    self.db.invitation_limits.update_one(
+                        {"_id": reserved}, {"$inc": {"count": -1}}
+                    )
+                raise HTTPException(
+                    429,
+                    "La limite quotidienne d’invitations est atteinte. Réessayez demain.",
+                )
+            counters.append(key)
+        try:
+            result = self.db.contact_invitations.insert_one(
+                {
+                    "candidateId": target,
+                    "recruiterId": user["_id"],
+                    "jobId": job["_id"],
+                    "status": "PENDING",
+                    "createdAt": now(),
+                }
+            )
+        except Exception as exc:
+            for reserved in counters:
+                self.db.invitation_limits.update_one(
+                    {"_id": reserved}, {"$inc": {"count": -1}}
+                )
+            if isinstance(exc, DuplicateKeyError):
+                raise HTTPException(409, "Invitation déjà envoyée")
+            raise
+        self.send(
+            target,
+            "Invitation à consulter une offre",
+            f"{establishment['name']} vous invite à consulter une offre. Votre identité et vos coordonnées restent masquées tant que vous ne choisissez pas de postuler avec votre accord.",
+            "/dashboard#invitations",
+            "invitation:" + str(result.inserted_id),
+        )
+        self.s.notify(
+            target,
+            "Invitation d’un recruteur",
+            "Retrouvez l’offre et les choix de réponse dans la rubrique Invitations de votre espace.",
+        )
+        return {"id": str(result.inserted_id), "status": "PENDING"}
+
     def apply(self, id, data, user):
         self.s.require_verified(user)
         if not data.consentToShare:
@@ -600,6 +714,14 @@ class MedHireService:
             record["_id"] = self.db.applications.insert_one(record).inserted_id
         except DuplicateKeyError:
             raise HTTPException(409, "Vous avez déjà postulé à cette offre")
+        self.db.contact_invitations.update_one(
+            {
+                "candidateId": user["_id"],
+                "jobId": job["_id"],
+                "status": {"$in": ["PENDING", "DECLINED"]},
+            },
+            {"$set": {"status": "APPLIED", "respondedAt": now()}},
+        )
         self.db.joboffers.update_one({"_id": job["_id"]}, {"$inc": {"applicants": 1}})
         self.db.consents.insert_one(
             {
@@ -846,6 +968,7 @@ def register_routes(app, svc):
             if record.get("moderated"):
                 raise HTTPException(403, "Offre clôturée par la modération")
         if data.status == "OPEN":
+            svc.complete_job(record)
             loyalty.reserve_publication(db, user, oid)
             if not record.get("publishedAt"):
                 db.joboffers.update_one(
@@ -1082,6 +1205,58 @@ def register_routes(app, svc):
             "pageSize": pageSize,
         }
 
+    @router.post("/api/candidates/{id}/invitations", status_code=201)
+    def invite_candidate(
+        id: str, data: ContactInvitation, user=Depends(s.role_required("RECRUITER"))
+    ):
+        return svc.invite(id, data, user)
+
+    @router.get("/api/my/contact-invitations")
+    def invitations(user=Depends(s.current_user)):
+        if user["role"] not in ("CANDIDATE", "RECRUITER"):
+            raise HTTPException(403, "Espace professionnel requis")
+        key = "candidateId" if user["role"] == "CANDIDATE" else "recruiterId"
+        rows = []
+        for item in (
+            db.contact_invitations.find({key: user["_id"]})
+            .sort("createdAt", -1)
+            .limit(100)
+        ):
+            job = db.joboffers.find_one({"_id": item["jobId"]}) or {}
+            employer = db.establishments.find_one({"userId": item["recruiterId"]}) or {}
+            owner = db.users.find_one(
+                {"_id": item["recruiterId"], "disabled": {"$ne": True}}
+            )
+            available = bool(
+                owner
+                and employer.get("approved")
+                and job.get("status") == "OPEN"
+                and not job.get("moderated")
+            )
+            rows.append(
+                {
+                    "id": str(item["_id"]),
+                    "jobId": str(item["jobId"]),
+                    "jobTitle": job.get("title", "Offre indisponible"),
+                    "establishmentName": employer.get(
+                        "name", "Établissement indisponible"
+                    ),
+                    "status": item["status"],
+                    "available": available,
+                }
+            )
+        return rows
+
+    @router.post("/api/my/contact-invitations/{id}/decline")
+    def decline_invitation(id: str, user=Depends(s.role_required("CANDIDATE"))):
+        changed = db.contact_invitations.update_one(
+            {"_id": s.identifier(id), "candidateId": user["_id"], "status": "PENDING"},
+            {"$set": {"status": "DECLINED", "respondedAt": now()}},
+        )
+        if not changed.modified_count:
+            raise HTTPException(404, "Invitation indisponible ou déjà traitée")
+        return {"ok": True}
+
     @router.get("/api/candidates/{id}")
     def detail(id: str, user=Depends(s.current_user)):
         return svc.candidate_detail(id, user)
@@ -1143,6 +1318,10 @@ def register_routes(app, svc):
             return {"ok": True}
         db.applications.update_one(
             {"_id": a["_id"]}, {"$set": {"status": "RETIREE", "updatedAt": now()}}
+        )
+        db.contact_invitations.update_one(
+            {"candidateId": user["_id"], "jobId": a["jobId"], "status": "APPLIED"},
+            {"$set": {"status": "WITHDRAWN", "respondedAt": now()}},
         )
         svc.send(
             a["recruiterId"],

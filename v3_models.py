@@ -237,6 +237,10 @@ class Job(Model):
         return value
 
 
+class ContactInvitation(Model):
+    jobId: str = Field(pattern=r"^[0-9a-fA-F]{24}$")
+
+
 class Application(Model):
     message: str = Field(default="", max_length=3000)
     consentToShare: bool
