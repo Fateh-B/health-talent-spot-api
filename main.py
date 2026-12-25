@@ -80,6 +80,7 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    expose_headers=["X-Uploads-Disabled"],
     allow_headers=["Content-Type", "X-CSRF-Token"],
 )
 DB_NAME = os.getenv("MONGODB_DB", "medhire_v3_dev")
@@ -116,8 +117,18 @@ def secret_key():
     return secret.encode()
 
 
+def uploads_disabled():
+    return ENVIRONMENT == "staging" and os.getenv("STAGING_DISABLE_UPLOADS") == "true"
+
+
+UPLOAD_REFUSAL = "Dépôt de fichiers désactivé en préproduction."
+
+
 def validate_runtime():
     secret_key()
+    flag = os.getenv("STAGING_DISABLE_UPLOADS", "false")
+    if flag not in ("true", "false") or (flag == "true" and ENVIRONMENT != "staging"):
+        raise RuntimeError("STAGING_DISABLE_UPLOADS=true est réservé au staging")
     if ENVIRONMENT in ("staging", "production"):
         if os.getenv("COOKIE_SECURE") != "true" or os.getenv(
             "COOKIE_SAMESITE", "lax"
@@ -135,6 +146,8 @@ def validate_runtime():
             raise RuntimeError("Origines HTTPS explicites obligatoires")
         if not os.getenv("PUBLIC_FRONTEND_URL", "").startswith("https://"):
             raise RuntimeError("URL publique HTTPS obligatoire")
+        if uploads_disabled():
+            return
         if os.getenv("SCAN_URL"):
             url = httpx.URL(os.environ["SCAN_URL"])
             if (
@@ -710,6 +723,9 @@ def mark_notifications_read(user=Depends(current_user)):
 
 
 def read_safe_pdf(file):
+    if uploads_disabled():
+        raise HTTPException(403, UPLOAD_REFUSAL)
+
     from io import BytesIO
     from pypdf import PdfReader
 
@@ -795,7 +811,9 @@ def upload_diploma(
 
 
 @app.get("/api/my/diplomas")
-def list_diplomas(user=Depends(role_required("CANDIDATE"))):
+def list_diplomas(response: Response, user=Depends(role_required("CANDIDATE"))):
+    if uploads_disabled():
+        response.headers["X-Uploads-Disabled"] = "true"
     return [
         {"id": str(d["_id"]), "qualificationIds": d["qualificationIds"]}
         for d in db.diplomas.find({"userId": user["_id"]}, {"content": 0})
@@ -938,6 +956,18 @@ async def security_headers(request: Request, call_next):
         and int(request.headers.get("content-length", "0")) > 3 * 1024 * 1024
     ):
         return Response(status_code=413)
+    # Refus avant le décodage multipart et la création de fichiers temporaires.
+    if (
+        uploads_disabled()
+        and request.method == "POST"
+        and request.url.path.rstrip("/") in {"/api/my/cv", "/api/my/diplomas"}
+    ):
+        return Response(
+            content=json.dumps({"detail": UPLOAD_REFUSAL}),
+            status_code=403,
+            media_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "same-origin"
@@ -993,6 +1023,7 @@ v3_service = MedHireService(
     db,
     SimpleNamespace(
         identifier=identifier,
+        uploads_disabled=uploads_disabled,
         current_user=current_user,
         role_required=role_required,
         require_verified=require_verified,

@@ -193,3 +193,50 @@ def test_legacy_or_incomplete_profile_can_be_hidden_without_collecting_more_data
     assert "birthName" not in stored
     assert client.get("/api/my/profile").json()["draftData"]["visibility"] == "PRIVATE"
     assert client.get("/api/candidates/preview").json()["total"] == 0
+
+
+def test_staging_application_without_files(client, register, monkeypatch):
+    _, job = pharmacy(client, register)
+    user = register()
+    # La fixture d'inscription crée normalement une pièce fictive.
+    main.db.diplomas.delete_many({"userId": ObjectId(user["id"])})
+    path = "/api/candidates/" + user["id"]
+    payload = {**PROFILE, "diplomaIds": []}
+    assert client.put(path, json=payload).status_code == 422
+    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    monkeypatch.setenv("STAGING_DISABLE_UPLOADS", "true")
+    assert client.get("/api/my/diplomas").headers["X-Uploads-Disabled"] == "true"
+    assert upload(client).status_code == 403
+    assert (
+        client.post(
+            "/api/my/cv", files={"file": ("cv.pdf", pdf(), "application/pdf")}
+        ).status_code
+        == 403
+    )
+    assert not main.db.files.count_documents({})
+    assert not main.db.diplomas.count_documents({})
+    assert (
+        client.put(path, json={**payload, "diplomaIds": [str(ObjectId())]}).status_code
+        == 422
+    )
+    response = client.put(path, json=payload)
+    assert response.status_code == 200, response.text
+    profile = main.db.candidates.find_one({"userId": ObjectId(user["id"])})
+    assert not profile["profileValidated"] and not profile["verifiedQualificationIds"]
+    assert (
+        client.post(
+            "/api/jobs/" + job["id"] + "/apply", json={"consentToShare": True}
+        ).status_code
+        == 201
+    )
+    admin_login(client)
+    assert (
+        client.put(
+            "/api/admin/candidates/" + user["id"] + "/qualifications",
+            json={
+                "qualificationIds": ["OTHER"],
+                "evidence": "Contrôle fictif sans pièce",
+            },
+        ).status_code
+        == 422
+    )

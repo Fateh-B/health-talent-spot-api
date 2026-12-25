@@ -151,3 +151,48 @@ def test_clamd(monkeypatch, reply):
         b"".join(call.args[0] for call in client.sendall.call_args_list)
         == b"zINSTREAM\0\0\0\0\x04test\0\0\0\0"
     )
+
+
+def test_staging_without_scanner(monkeypatch):
+    for key in ("SCAN_URL", "SCAN_TOKEN", "CLAMAV_HOST", "STAGING_DISABLE_UPLOADS"):
+        monkeypatch.delenv(key, raising=False)
+    with pytest.raises(RuntimeError):
+        main.validate_runtime()
+    monkeypatch.setenv("STAGING_DISABLE_UPLOADS", "true")
+    main.validate_runtime()
+    monkeypatch.delenv("BREVO_API_KEY")
+    with pytest.raises(RuntimeError):
+        main.validate_runtime()
+
+
+@pytest.mark.parametrize(
+    "env,flag", [("production", "true"), ("staging", "yes"), ("development", "true")]
+)
+def test_invalid_upload_configuration(monkeypatch, env, flag):
+    monkeypatch.setattr(main, "ENVIRONMENT", env)
+    monkeypatch.setenv("STAGING_DISABLE_UPLOADS", flag)
+    with pytest.raises(RuntimeError):
+        main.validate_runtime()
+
+
+@pytest.mark.parametrize("route", ["/api/my/cv", "/api/my/diplomas"])
+def test_block_before_multipart(monkeypatch, route):
+    from fastapi.testclient import TestClient
+    from starlette.formparsers import MultiPartParser
+
+    monkeypatch.setenv("STAGING_DISABLE_UPLOADS", "true")
+    parser = MagicMock(side_effect=AssertionError("unexpected multipart"))
+    monkeypatch.setattr(MultiPartParser, "parse", parser)
+    client = TestClient(main.app, headers={"Origin": "https://ui.example.test"})
+    response = client.post(
+        route, files={"file": ("test.pdf", b"%PDF-test", "application/pdf")}
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"] == main.UPLOAD_REFUSAL
+    parser.assert_not_called()
+    file = MagicMock()
+    with pytest.raises(main.HTTPException) as exc:
+        main.read_safe_pdf(file)
+    assert exc.value.status_code == 403
+    file.file.read.assert_not_called()
+    httpx.post.assert_not_called()

@@ -27,6 +27,14 @@ SCAN_TOKEN=<secret aléatoire indépendant partagé avec la passerelle>
 - Avec 512 Mo de RAM, limiter la concurrence et mesurer les pics pendant l’analyse PDF et les connexions. Aucun test de charge ici. La veille après inactivité peut retarder la file et le réveil peut dépasser le délai du proxy. Vérifier /health puis réessayer depuis le site. Aucun traitement périodique garanti pendant la veille.
 - Brevo utilise HTTPS 443, sans SMTP sortant 25/465/587. Vérifier domaine, expéditeur et quota. Désactiver le suivi des clics pour les liens personnels. Une acceptation API ne garantit pas la livraison. Les liens de compte expirent après 30 minutes. En cas de 503 à l’inscription le compte peut déjà exister. Se connecter puis demander un renvoi. La file de notifications conserve cinq tentatives.
 
+## Staging sans serveur antivirus
+
+Avec `APP_ENV=staging`, ajouter `STAGING_DISABLE_UPLOADS=true`. Omettre alors SCAN_URL, SCAN_TOKEN et CLAMAV_HOST. Conserver les réglages MongoDB, HTTPS, cookies et emails. Aucun réglage Netlify supplémentaire.
+
+Les POST de CV et diplômes sont refusés avant traitement multipart (403 pour une requête ordinaire). Le profil peut contenir des qualifications déclarées sans pièces. Une candidature avec consentement et email vérifié reste possible. L’administration ne peut pas certifier les qualifications sans preuve. Les documents déjà stockés gardent leurs contrôles d’accès.
+
+Le blocage reste prioritaire même si un scanner est renseigné. Pour rétablir les dépôts, configurer et vérifier le scanner, retirer la variable puis redémarrer. Toute analyse absente ou non concluante entraîne un refus. La valeur true interdit le démarrage en production.
+
 ## Antivirus séparé
 
 Sur une machine de confiance existante disposant de RAM suffisante, installer clamd et freshclam, limiter clamd au réseau local de la machine, maintenir les signatures et activer AlertExceedsMax. Installer les dépendances Python de l’API et copier antivirus.py et scan_gateway.py. Définir CLAMAV_HOST=127.0.0.1, CLAMAV_PORT=3310 et le même SCAN_TOKEN. Exécuter `uvicorn scan_gateway:app --host 127.0.0.1 --port 8100` derrière un proxy HTTPS avec certificat valide, limitation de débit et corps limité à 2 Mio. Interdire la journalisation des corps et des en-têtes sensibles. Ne jamais exposer 3310 publiquement.

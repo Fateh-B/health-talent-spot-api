@@ -316,9 +316,13 @@ class MedHireService:
                 }
             )
         )
-        if len(documents) != len(set(data.diplomaIds)) or not set(
-            data.qualificationIds
-        ).issubset({q for d in documents for q in d["qualificationIds"]}):
+        # Les références fournies doivent toujours appartenir au candidat.
+        supported = set(data.qualificationIds).issubset(
+            {q for d in documents for q in d["qualificationIds"]}
+        )
+        if len(documents) != len(set(data.diplomaIds)) or (
+            not supported and not self.s.uploads_disabled()
+        ):
             raise HTTPException(
                 422,
                 "Joignez un justificatif PDF pour chaque diplôme ou autorisation sélectionné",
@@ -361,7 +365,8 @@ class MedHireService:
             )
         )
         values["profileValidated"] = (
-            bool(previous.get("profileValidated"))
+            supported
+            and bool(previous.get("profileValidated"))
             and not identity_changed
             and not any(
                 previous.get(k) != values[k]
@@ -376,7 +381,7 @@ class MedHireService:
         )
         verified = (
             set()
-            if identity_changed
+            if identity_changed or not supported
             else set(previous.get("verifiedQualificationIds", []))
         ) & set(values["qualificationIds"])
         values["verifiedQualificationIds"] = sorted(verified)

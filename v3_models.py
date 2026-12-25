@@ -115,7 +115,7 @@ class Profile(Model):
     givenNames: str = Field(min_length=1, max_length=80)
     gender: Literal["HOMME", "FEMME"]
     otherQualification: str = Field(default="", max_length=200)
-    diplomaIds: list[str] = Field(min_length=1, max_length=20)
+    diplomaIds: list[str] = Field(max_length=20)
 
     @field_validator("birthName", "usageName", "givenNames")
     @classmethod
