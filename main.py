@@ -6,7 +6,8 @@ import logging
 from contextlib import suppress
 from types import SimpleNamespace
 from medhire_v3 import MedHireService, register_routes
-from email_delivery import flush
+from email_delivery import flush, send_brevo
+import httpx
 from cv_pdf import generate
 from v3_models import professional_text, Profile
 import loyalty
@@ -42,7 +43,6 @@ load_dotenv()
 
 @asynccontextmanager
 async def lifespan(app):
-    validate_runtime()
     ensure_indexes()
 
     async def mail_worker():
@@ -119,18 +119,35 @@ def secret_key():
 def validate_runtime():
     secret_key()
     if ENVIRONMENT in ("staging", "production"):
-        if os.getenv("COOKIE_SECURE") != "true" or os.getenv("MAIL_MODE") != "smtp":
-            raise RuntimeError(
-                "HTTPS, cookies sécurisés et emails SMTP sont obligatoires"
-            )
+        if os.getenv("COOKIE_SECURE") != "true" or os.getenv(
+            "COOKIE_SAMESITE", "lax"
+        ) not in ("lax", "strict", "none"):
+            raise RuntimeError("Cookies sécurisés obligatoires")
+        required = {
+            "smtp": ("SMTP_HOST", "SMTP_FROM"),
+            "brevo": ("BREVO_API_KEY", "MAIL_FROM"),
+        }.get(os.getenv("MAIL_MODE"))
+        if not required or not all(os.getenv(key, "").strip() for key in required):
+            raise RuntimeError("Configurer le service email transactionnel")
         if not ALLOWED_ORIGINS or any(
             not x.startswith("https://") for x in ALLOWED_ORIGINS
         ):
             raise RuntimeError("Origines HTTPS explicites obligatoires")
         if not os.getenv("PUBLIC_FRONTEND_URL", "").startswith("https://"):
             raise RuntimeError("URL publique HTTPS obligatoire")
-        if any(not os.getenv(key) for key in ("SMTP_HOST", "SMTP_FROM", "CLAMAV_HOST")):
-            raise RuntimeError("Configurer SMTP et antivirus avant la préproduction")
+        if os.getenv("SCAN_URL"):
+            url = httpx.URL(os.environ["SCAN_URL"])
+            if (
+                url.scheme != "https"
+                or not url.host
+                or url.userinfo
+                or url.query
+                or url.fragment
+                or not os.getenv("SCAN_TOKEN", "").strip()
+            ):
+                raise RuntimeError("Antivirus HTTPS authentifié obligatoire")
+        elif not os.getenv("CLAMAV_HOST"):
+            raise RuntimeError("Configurer un antivirus")
 
 
 def utcnow():
@@ -332,18 +349,7 @@ class Login(StrictModel):
 
 
 def ensure_indexes():
-    secret_key()
-    if ENVIRONMENT in ("staging", "production"):
-        if os.getenv("COOKIE_SECURE", "true") != "true" or not all(
-            o.startswith("https://") for o in ALLOWED_ORIGINS
-        ):
-            raise RuntimeError("HTTPS et cookies Secure obligatoires")
-        if (
-            os.getenv("MAIL_MODE") == "local"
-            or not os.getenv("SMTP_HOST")
-            or not os.getenv("SMTP_FROM")
-        ):
-            raise RuntimeError("SMTP réel obligatoire hors environnement de test")
+    validate_runtime()
     db.files.create_index("userId", unique=True)
     db.diplomas.create_index("userId")
     db.sessions.create_index("expiresAt", expireAfterSeconds=0)
@@ -525,6 +531,21 @@ def issue_email_token(user, purpose):
         db.mail_outbox.insert_one(
             {"to": user["email"], "url": url, "createdAt": utcnow()}
         )
+        db.tokens.insert_one(record)
+        return
+    subject = "MedHire — " + (
+        "Vérification de votre adresse"
+        if purpose == "verify"
+        else "Réinitialisation du mot de passe"
+    )
+    body = "Ce lien personnel expire dans 30 minutes :\n" + url
+    if os.getenv("MAIL_MODE") == "brevo":
+        try:
+            send_brevo(user["email"], subject, body)
+        except RuntimeError:
+            raise HTTPException(
+                503, "Envoi email indisponible, veuillez réessayer"
+            ) from None
     else:
         host = os.getenv("SMTP_HOST")
         if not host:
@@ -532,12 +553,8 @@ def issue_email_token(user, purpose):
         message = EmailMessage()
         message["From"] = os.environ["SMTP_FROM"]
         message["To"] = user["email"]
-        message["Subject"] = "MedHire — " + (
-            "Vérification de votre adresse"
-            if purpose == "verify"
-            else "Réinitialisation du mot de passe"
-        )
-        message.set_content("Ce lien personnel expire dans 30 minutes :\n" + url)
+        message["Subject"] = subject
+        message.set_content(body)
         try:
             with smtplib.SMTP(
                 host, int(os.getenv("SMTP_PORT", "587")), timeout=10
@@ -930,23 +947,27 @@ async def security_headers(request: Request, call_next):
 
 def scan_pdf(content):
     """ClamAV INSTREAM : indisponibilité ou détection entraîne un refus fermé."""
-    import socket
-    import struct
+    from antivirus import scan_clamd
 
-    host = os.getenv("CLAMAV_HOST")
-    if not host:
-        raise ValueError("Antivirus indisponible")
-    with socket.create_connection(
-        (host, int(os.getenv("CLAMAV_PORT", "3310"))), timeout=10
-    ) as conn:
-        conn.sendall(b"zINSTREAM\0")
-        for start in range(0, len(content), 65536):
-            block = content[start : start + 65536]
-            conn.sendall(struct.pack("!I", len(block)) + block)
-        conn.sendall(struct.pack("!I", 0))
-        result = conn.recv(4096)
-        if not result.rstrip(b"\0\n").endswith(b": OK"):
+    if os.getenv("SCAN_URL"):
+        response = httpx.post(
+            os.environ["SCAN_URL"],
+            headers={
+                "Authorization": "Bearer " + os.environ["SCAN_TOKEN"],
+                "Content-Type": "application/pdf",
+            },
+            content=content,
+            timeout=12,
+            follow_redirects=False,
+        )
+        if response.status_code != 200 or response.json() != {
+            "verdict": "clean",
+            "sha256": hashlib.sha256(content).hexdigest(),
+        }:
             raise ValueError("Analyse antivirus refusée")
+        return
+
+    scan_clamd(content)
 
 
 @app.patch("/api/admin/jobs/{job_id}/close")

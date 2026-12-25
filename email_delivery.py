@@ -1,11 +1,34 @@
 """File durable d'emails ; aucun CV ni coordonnées d'un tiers dans les notifications."""
 
+import httpx
 import os
 import smtplib
 import hashlib
 from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
 from pymongo import ReturnDocument
+
+
+def send_brevo(recipient, subject, body):
+    """Ne jamais journaliser la réponse, le lien ou la clé."""
+    try:
+        response = httpx.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={"api-key": os.environ["BREVO_API_KEY"]},
+            json={
+                "sender": {"email": os.environ["MAIL_FROM"]},
+                "to": [{"email": recipient}],
+                "subject": subject,
+                "textContent": body,
+            },
+            timeout=10,
+            follow_redirects=False,
+        )
+        if response.status_code == 201 and response.json().get("messageId"):
+            return
+    except (httpx.HTTPError, ValueError, KeyError, AttributeError):
+        pass
+    raise RuntimeError("Envoi email indisponible")
 
 
 def now():
@@ -97,6 +120,12 @@ def flush(db, environment, limit=20):
                     },
                     upsert=True,
                 )
+            elif os.getenv("MAIL_MODE") == "brevo":
+                send_brevo(
+                    message["to"],
+                    message["subject"],
+                    message["body"] + "\n\n" + message["url"],
+                )
             else:
                 if not os.getenv("SMTP_HOST"):
                     raise RuntimeError("SMTP manquant")
@@ -127,7 +156,8 @@ def flush(db, environment, limit=20):
                     "$set": {
                         "state": "FAILED" if attempts >= 5 else "PENDING",
                         "availableAt": now() + timedelta(minutes=min(2**attempts, 60)),
-                        "lastError": "Envoi indisponible — vérifier le service SMTP",
+                        "lastError": "Envoi indisponible — vérifier le service "
+                        + ("Brevo" if os.getenv("MAIL_MODE") == "brevo" else "SMTP"),
                     }
                 },
             )
