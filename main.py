@@ -9,6 +9,8 @@ from medhire_v3 import MedHireService, register_routes
 from email_delivery import flush, send_brevo
 import httpx
 from cv_pdf import generate
+import cloud_scan
+from threading import BoundedSemaphore
 from v3_models import professional_text, Profile
 import loyalty
 import re
@@ -147,6 +149,9 @@ def validate_runtime():
         if not os.getenv("PUBLIC_FRONTEND_URL", "").startswith("https://"):
             raise RuntimeError("URL publique HTTPS obligatoire")
         if uploads_disabled():
+            return
+        if cloud_scan.enabled():
+            cloud_scan.settings()
             return
         if os.getenv("SCAN_URL"):
             url = httpx.URL(os.environ["SCAN_URL"])
@@ -479,9 +484,9 @@ def health():
 
 
 # Les limites sont partagées entre les processus via MongoDB (aucune adresse IP en clair).
-def throttle(request, action, limit):
+def throttle(request, action, limit, *, identity=None):
     fingerprint = hashlib.sha256(
-        (request.client.host if request.client else "unknown").encode()
+        (identity or (request.client.host if request.client else "unknown")).encode()
     ).hexdigest()
     bucket = int(utcnow().timestamp()) // 900
     key = f"{action}:{fingerprint}:{bucket}"
@@ -722,6 +727,21 @@ def mark_notifications_read(user=Depends(current_user)):
     return {"ok": True}
 
 
+_pdf_slot = BoundedSemaphore(1)
+
+
+def candidate_pdf(file, user, request):
+    require_verified(user)
+    throttle(request, "pdf", 30)
+    throttle(request, "pdf-user", 6, identity=str(user["_id"]))
+    if not _pdf_slot.acquire(blocking=False):
+        raise HTTPException(503, "Analyse en cours. Réessayez dans un instant.")
+    try:
+        return read_safe_pdf(file)
+    finally:
+        _pdf_slot.release()
+
+
 def read_safe_pdf(file):
     if uploads_disabled():
         raise HTTPException(403, UPLOAD_REFUSAL)
@@ -735,11 +755,11 @@ def read_safe_pdf(file):
     if file.content_type != "application/pdf" or not content.startswith(b"%PDF-"):
         raise HTTPException(422, "Un fichier PDF valide est requis")
     try:
+        if ENVIRONMENT in ("staging", "production"):
+            scan_pdf(content)
         reader = PdfReader(BytesIO(content), strict=True)
         if reader.is_encrypted or not 1 <= len(reader.pages) <= 10:
             raise ValueError("PDF non accepté")
-        if ENVIRONMENT in ("staging", "production"):
-            scan_pdf(content)
         forbidden = {
             "/JavaScript",
             "/JS",
@@ -763,6 +783,8 @@ def read_safe_pdf(file):
         root = reader.trailer["/Root"]
         if any(key in root for key in ("/OpenAction", "/AA", "/Names")):
             raise ValueError("Contenu actif interdit")
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(
             422, "PDF invalide, chiffré ou contenant des éléments actifs"
@@ -772,13 +794,14 @@ def read_safe_pdf(file):
 
 @app.post("/api/my/diplomas", status_code=201)
 def upload_diploma(
+    request: Request,
     qualificationId: str = Form(...),
     file: UploadFile = File(...),
     user=Depends(role_required("CANDIDATE")),
 ):
     if qualificationId != "OTHER":
         v3_service.row(qualificationId, "qualification")
-    content = read_safe_pdf(file)
+    content = candidate_pdf(file, user, request)
     # Reserve a slot atomically, including documents uploaded before this counter existed.
     db.users.update_one(
         {"_id": user["_id"], "diplomaCount": {"$exists": False}},
@@ -812,8 +835,7 @@ def upload_diploma(
 
 @app.get("/api/my/diplomas")
 def list_diplomas(response: Response, user=Depends(role_required("CANDIDATE"))):
-    if uploads_disabled():
-        response.headers["X-Uploads-Disabled"] = "true"
+    response.headers["X-Uploads-Disabled"] = "true" if uploads_disabled() else "false"
     return [
         {"id": str(d["_id"]), "qualificationIds": d["qualificationIds"]}
         for d in db.diplomas.find({"userId": user["_id"]}, {"content": 0})
@@ -842,8 +864,12 @@ def download_diploma(document_id: str, user=Depends(current_user)):
 
 
 @app.post("/api/my/cv")
-def upload_cv(file: UploadFile = File(...), user=Depends(role_required("CANDIDATE"))):
-    content = read_safe_pdf(file)
+def upload_cv(
+    request: Request,
+    file: UploadFile = File(...),
+    user=Depends(role_required("CANDIDATE")),
+):
+    content = candidate_pdf(file, user, request)
     db.files.update_one(
         {"userId": user["_id"]},
         {"$set": {"content": content, "updatedAt": utcnow()}},
@@ -976,7 +1002,9 @@ async def security_headers(request: Request, call_next):
 
 
 def scan_pdf(content):
-    """ClamAV INSTREAM : indisponibilité ou détection entraîne un refus fermé."""
+    """Aucun repli sur un autre fournisseur en cas d’échec."""
+    if cloud_scan.enabled():
+        return cloud_scan.scan(content, db.rate_limits)
     from antivirus import scan_clamd
 
     if os.getenv("SCAN_URL"):
