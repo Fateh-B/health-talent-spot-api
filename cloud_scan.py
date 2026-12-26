@@ -85,5 +85,7 @@ def scan(content: bytes, counters):
         raise HTTPException(503, "Analyse indisponible. Document refusé.") from None
     if not isinstance(result, dict) or set(result) != {"CleanResult", "FoundViruses"}:
         raise HTTPException(503, "Résultat antivirus incertain. Document refusé.")
-    if result["CleanResult"] is not True or result["FoundViruses"] != []:
+    # VirusScanResult allows a null list. Never treat a missing key as null.
+    found = result["FoundViruses"]
+    if result["CleanResult"] is not True or (found is not None and found != []):
         raise HTTPException(422, "Document refusé par le contrôle antivirus.")

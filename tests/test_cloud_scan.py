@@ -19,7 +19,7 @@ def scanner(client, monkeypatch):
 
     def handle(request):
         outbound.append(request)
-        assert request.url == cloud_scan.ENDPOINT
+        assert request.url == "https://api.cloudmersive.com/virus/scan/file"
         assert request.method == "POST"
         assert request.headers["Apikey"] == "synthetic"
         assert b'name="inputFile"; filename="document.pdf"' in request.content
@@ -62,7 +62,16 @@ def cv(client, content):
         (200, b"not-json"),
         (200, b'{"CleanResult":true}'),
         (200, b'{"CleanResult":1,"FoundViruses":[]}'),
-        (200, b'{"CleanResult":true,"FoundViruses":null}'),
+        (200, b'{"CleanResult":false,"FoundViruses":null}'),
+        (200, b'{"CleanResult":false,"FoundViruses":[{"VirusName":"Synthetic"}]}'),
+        (200, b'{"CleanResult":true,"FoundViruses":[{"VirusName":"Synthetic"}]}'),
+        (200, b'{"CleanResult":true,"FoundViruses":false}'),
+        (200, b'{"CleanResult":true,"FoundViruses":{}}'),
+        (200, b'{"CleanResult":true,"FoundViruses":""}'),
+        (200, b'{"CleanResult":null,"FoundViruses":null}'),
+        (200, b'{"CleanResult":"true","FoundViruses":null}'),
+        (200, b'{"FoundViruses":null}'),
+        (200, b'{"CleanResult":true,"FoundViruses":[{}],"FoundViruses":null}'),
         (200, b'{"CleanResult":true,"FoundViruses":[{}]}'),
         (200, b'{"CleanResult":false,"FoundViruses":[]}'),
         (200, b'{"CleanResult":false,"CleanResult":true,"FoundViruses":[]}'),
@@ -84,6 +93,19 @@ def test_failure_never_replaces_files(client, register, scanner, monkeypatch, re
     assert upload(client).status_code in (422, 503)
     assert main.db.files.find_one() == before
     assert main.db.diplomas.count_documents({}) == count
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("body", [CLEAN, b'{"CleanResult":true,"FoundViruses":null}'])
+def test_clean_verdict_for_both_routes(client, register, scanner, monkeypatch, body):
+    register()
+    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    calls, replies = scanner
+    replies.extend([(200, body)] * 2)
+    data = pdf()
+    assert cv(client, data).status_code == 200
+    assert main.db.files.find_one()["content"] == data
+    assert upload(client, content=data).status_code == 201
     assert len(calls) == 2
 
 
