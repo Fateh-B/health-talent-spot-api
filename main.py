@@ -46,6 +46,10 @@ load_dotenv()
 @asynccontextmanager
 async def lifespan(app):
     ensure_indexes()
+    if ENVIRONMENT == "staging" and uploads_disabled():
+        from scan_diagnostic import run_once
+
+        await asyncio.to_thread(run_once, db)
 
     async def mail_worker():
         while True:

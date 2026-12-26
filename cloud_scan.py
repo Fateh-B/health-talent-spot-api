@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 from fastapi import HTTPException
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 ENDPOINT = "https://api.cloudmersive.com/virus/scan/file"
@@ -32,14 +33,23 @@ def reserve(counters, limit):
     # The unique _id makes an upsert past the cap fail, even across workers.
     now = datetime.now(timezone.utc)
     try:
-        counters.update_one(
+        updated = counters.find_one_and_update(
             {"_id": f"cloudmersive:{now:%Y-%m}", "count": {"$lt": limit}},
             {
                 "$inc": {"count": 1},
                 "$setOnInsert": {"expiresAt": now + timedelta(days=95)},
             },
             upsert=True,
+            projection={"count": 1},
+            return_document=ReturnDocument.AFTER,
         )
+        if (
+            not updated
+            or type(updated.get("count")) is not int
+            or not 1 <= updated["count"] <= limit
+        ):
+            raise RuntimeError("Réservation non confirmée")
+        return updated["count"]
     except DuplicateKeyError:
         raise HTTPException(429, "Quota d’analyses atteint. Dépôt suspendu.") from None
 
@@ -50,10 +60,12 @@ def unique_fields(pairs):
     return dict(pairs)
 
 
-def scan(content: bytes, counters):
+def scan(content: bytes, counters, *, report=None):
     try:
         key, limit = settings()
-        reserve(counters, limit)
+        count = reserve(counters, limit)
+        if report is not None:
+            report["count"] = count
         # Keep the exact immutable bytes later stored. Never send the original name.
         with httpx.Client(
             timeout=12, follow_redirects=False, trust_env=False
@@ -64,6 +76,8 @@ def scan(content: bytes, counters):
                 headers={"Apikey": key, "Accept-Encoding": "identity"},
                 files={"inputFile": ("document.pdf", content, "application/pdf")},
             ) as response:
+                if report is not None:
+                    report["http"] = response.status_code
                 if (
                     response.status_code != 200
                     or response.headers.get("content-type", "")
@@ -88,4 +102,14 @@ def scan(content: bytes, counters):
     # VirusScanResult allows a null list. Never treat a missing key as null.
     found = result["FoundViruses"]
     if result["CleanResult"] is not True or (found is not None and found != []):
+        if (
+            report is not None
+            and result["CleanResult"] is False
+            and isinstance(found, list)
+            and found
+        ):
+            report["verdict"] = "detected"
         raise HTTPException(422, "Document refusé par le contrôle antivirus.")
+    if report is not None:
+        report["verdict"] = "clean"
+        report["found"] = "null" if found is None else "empty"
