@@ -10,6 +10,7 @@ from email_delivery import flush, send_brevo
 import httpx
 from cv_pdf import generate
 import cloud_scan
+import document_store as store
 from threading import BoundedSemaphore
 from v3_models import professional_text, Profile
 import loyalty
@@ -86,7 +87,7 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    expose_headers=["X-Uploads-Disabled"],
+    expose_headers=["X-Uploads-Disabled", "X-Original-CV"],
     allow_headers=["Content-Type", "X-CSRF-Token"],
 )
 DB_NAME = os.getenv("MONGODB_DB", "medhire_v3_dev")
@@ -123,8 +124,18 @@ def secret_key():
     return secret.encode()
 
 
-def uploads_disabled():
-    return ENVIRONMENT == "staging" and os.getenv("STAGING_DISABLE_UPLOADS") == "true"
+def uploads_disabled(user=None):
+    if ENVIRONMENT != "staging":
+        return False
+    if user is not None:
+        return not store.pilot(user)
+    return os.getenv("STAGING_DISABLE_UPLOADS") == "true"
+
+
+def require_deposit(user):
+    if uploads_disabled(user):
+        raise HTTPException(403, UPLOAD_REFUSAL)
+    require_verified(user)
 
 
 UPLOAD_REFUSAL = "Dépôt de fichiers désactivé en préproduction."
@@ -734,20 +745,20 @@ def mark_notifications_read(user=Depends(current_user)):
 _pdf_slot = BoundedSemaphore(1)
 
 
-def candidate_pdf(file, user, request):
-    require_verified(user)
+def candidate_pdf(file, user, request, *, diploma=False):
+    require_deposit(user)
     throttle(request, "pdf", 30)
     throttle(request, "pdf-user", 6, identity=str(user["_id"]))
     if not _pdf_slot.acquire(blocking=False):
         raise HTTPException(503, "Analyse en cours. Réessayez dans un instant.")
     try:
-        return read_safe_pdf(file)
+        return read_safe_pdf(file, user, diploma)
     finally:
         _pdf_slot.release()
 
 
-def read_safe_pdf(file):
-    if uploads_disabled():
+def read_safe_pdf(file, user=None, diploma=False):
+    if not user or uploads_disabled(user):
         raise HTTPException(403, UPLOAD_REFUSAL)
 
     from io import BytesIO
@@ -756,8 +767,15 @@ def read_safe_pdf(file):
     content = file.file.read(2 * 1024 * 1024 + 1)
     if len(content) > 2 * 1024 * 1024:
         raise HTTPException(413, "Document limité à 2 Mo")
-    if file.content_type != "application/pdf" or not content.startswith(b"%PDF-"):
+    if (
+        file.content_type != "application/pdf"
+        or not content.startswith(b"%PDF-")
+        or b"%%EOF" not in content[-1024:]
+    ):
         raise HTTPException(422, "Un fichier PDF valide est requis")
+    store.check_capacity(
+        db, user["_id"], len(content), diploma, ENVIRONMENT == "staging"
+    )
     try:
         if ENVIRONMENT in ("staging", "production"):
             scan_pdf(content)
@@ -803,43 +821,51 @@ def upload_diploma(
     file: UploadFile = File(...),
     user=Depends(role_required("CANDIDATE")),
 ):
+    require_deposit(user)
     if qualificationId != "OTHER":
         v3_service.row(qualificationId, "qualification")
-    content = candidate_pdf(file, user, request)
-    # Reserve a slot atomically, including documents uploaded before this counter existed.
-    db.users.update_one(
-        {"_id": user["_id"], "diplomaCount": {"$exists": False}},
-        {
-            "$set": {
-                "diplomaCount": db.diplomas.count_documents({"userId": user["_id"]})
-            }
-        },
-    )
-    reserved = db.users.update_one(
-        {"_id": user["_id"], "diplomaCount": {"$lt": 20}}, {"$inc": {"diplomaCount": 1}}
-    )
-    if not reserved.modified_count:
-        raise HTTPException(
-            409,
-            "Limite de 20 justificatifs atteinte. Contactez l’administration pour remplacer un ancien document.",
+    content = candidate_pdf(file, user, request, diploma=True)
+    owner = user["_id"]
+    with store.write(db, owner, allocating=True) as session:
+        store.check_capacity(
+            db, owner, len(content), True, ENVIRONMENT == "staging", session
         )
-    doc = {
-        "userId": user["_id"],
-        "qualificationIds": [qualificationId],
-        "content": content,
-        "createdAt": utcnow(),
-    }
-    try:
-        doc["_id"] = db.diplomas.insert_one(doc).inserted_id
-    except Exception:
-        db.users.update_one({"_id": user["_id"]}, {"$inc": {"diplomaCount": -1}})
-        raise
-    return {"id": str(doc["_id"]), "qualificationIds": doc["qualificationIds"]}
+        count = db.diplomas.count_documents({"userId": owner}, session=session)
+        doc = {
+            "userId": owner,
+            "qualificationIds": [qualificationId],
+            "content": content,
+            "createdAt": utcnow(),
+        }
+        result = db.diplomas.insert_one(doc, session=session)
+        db.users.update_one(
+            {"_id": owner}, {"$max": {"diplomaCount": count}}, session=session
+        )
+        db.users.update_one(
+            {"_id": owner}, {"$inc": {"diplomaCount": 1}}, session=session
+        )
+    return {"id": str(result.inserted_id), "qualificationIds": doc["qualificationIds"]}
+
+
+@app.delete("/api/my/diplomas/{document_id}")
+def delete_diploma(document_id: str, user=Depends(role_required("CANDIDATE"))):
+    require_deposit(user)
+    revoked = store.remove_diploma(db, user["_id"], identifier(document_id))
+    return {"ok": True, "validationRevoked": revoked}
 
 
 @app.get("/api/my/diplomas")
 def list_diplomas(response: Response, user=Depends(role_required("CANDIDATE"))):
-    response.headers["X-Uploads-Disabled"] = "true" if uploads_disabled() else "false"
+    response.headers["X-Uploads-Disabled"] = (
+        "true" if uploads_disabled(user) else "false"
+    )
+    if not uploads_disabled(user):
+        original = db.files.find_one(
+            {"userId": user["_id"], "content": {"$ne": b""}}, {"_id": 1, "revision": 1}
+        )
+        response.headers["X-Original-CV"] = (
+            str(original.get("revision", original["_id"])) if original else ""
+        )
     return [
         {"id": str(d["_id"]), "qualificationIds": d["qualificationIds"]}
         for d in db.diplomas.find({"userId": user["_id"]}, {"content": 0})
@@ -874,14 +900,40 @@ def upload_cv(
     user=Depends(role_required("CANDIDATE")),
 ):
     content = candidate_pdf(file, user, request)
-    db.files.update_one(
-        {"userId": user["_id"]},
-        {"$set": {"content": content, "updatedAt": utcnow()}},
-        upsert=True,
-    )
-    db.candidates.update_one(
-        {"userId": user["_id"]}, {"$set": {"hasCV": True}}, upsert=True
-    )
+    owner = user["_id"]
+    with store.write(db, owner, allocating=True) as session:
+        store.check_capacity(
+            db, owner, len(content), False, ENVIRONMENT == "staging", session
+        )
+        revision = ObjectId()
+        db.files.update_one(
+            {"userId": owner},
+            {"$set": {"content": content, "updatedAt": utcnow(), "revision": revision}},
+            upsert=True,
+            session=session,
+        )
+    # hasCV describes the generated profile, independent of the private upload.
+    return {"ok": True, "id": str(revision)}
+
+
+@app.delete("/api/my/cv/{document_id}")
+def delete_cv(document_id: str, user=Depends(role_required("CANDIDATE"))):
+    require_deposit(user)
+    owner = user["_id"]
+    with store.write(db, owner) as session:
+        revision = identifier(document_id)
+        result = db.files.delete_one(
+            {
+                "userId": owner,
+                "$or": [
+                    {"revision": revision},
+                    {"revision": {"$exists": False}, "_id": revision},
+                ],
+            },
+            session=session,
+        )
+        if not result.deleted_count:
+            raise HTTPException(404, "CV original introuvable")
     return {"ok": True}
 
 
@@ -988,16 +1040,24 @@ async def security_headers(request: Request, call_next):
         return Response(status_code=413)
     # Refus avant le décodage multipart et la création de fichiers temporaires.
     if (
-        uploads_disabled()
+        ENVIRONMENT == "staging"
         and request.method == "POST"
         and request.url.path.rstrip("/") in {"/api/my/cv", "/api/my/diplomas"}
     ):
-        return Response(
-            content=json.dumps({"detail": UPLOAD_REFUSAL}),
-            status_code=403,
-            media_type="application/json",
-            headers={"Cache-Control": "no-store"},
-        )
+        try:
+            if uploads_disabled():
+                raise HTTPException(403, UPLOAD_REFUSAL)
+            # Authenticate before Starlette spools any file. The route rechecks
+            # the session and permissions after parsing the multipart body.
+            user = await asyncio.to_thread(current_user, request)
+            require_deposit(user)
+        except HTTPException as error:
+            return Response(
+                content=json.dumps({"detail": error.detail}),
+                status_code=error.status_code,
+                media_type="application/json",
+                headers={"Cache-Control": "no-store"},
+            )
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "same-origin"

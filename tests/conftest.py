@@ -75,3 +75,12 @@ def register(client):
         return data["user"]
 
     return create
+
+
+def select_pilot(monkeypatch, user):
+    """Explicit local opt-in, never load hosted settings."""
+    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    monkeypatch.setenv("SCAN_PROVIDER", "cloudmersive")
+    monkeypatch.setenv("STAGING_DISABLE_UPLOADS", "false")
+    monkeypatch.setenv("STAGING_UPLOAD_PILOT", "true")
+    monkeypatch.setenv("STAGING_UPLOAD_ALLOWED_USER_IDS", str(user["id"]))

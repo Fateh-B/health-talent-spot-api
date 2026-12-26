@@ -3,6 +3,7 @@
 import os
 import json
 import loyalty
+import document_store as store
 from locations import GEOGRAPHY
 import re
 from datetime import datetime, timezone
@@ -321,7 +322,7 @@ class MedHireService:
             {q for d in documents for q in d["qualificationIds"]}
         )
         if len(documents) != len(set(data.diplomaIds)) or (
-            not supported and not self.s.uploads_disabled()
+            not supported and not self.s.uploads_disabled(user)
         ):
             raise HTTPException(
                 422,
@@ -385,11 +386,14 @@ class MedHireService:
             else set(previous.get("verifiedQualificationIds", []))
         ) & set(values["qualificationIds"])
         values["verifiedQualificationIds"] = sorted(verified)
-        self.db.candidates.update_one(
-            {"userId": user["_id"]},
-            {"$set": values, "$setOnInsert": {"createdAt": now()}},
-            upsert=True,
-        )
+        with store.write(self.db, user["_id"]) as session:
+            store.check_references(self.db, user["_id"], values, session)
+            self.db.candidates.update_one(
+                {"userId": user["_id"]},
+                {"$set": values, "$setOnInsert": {"createdAt": now()}},
+                upsert=True,
+                session=session,
+            )
         self.db.users.update_one(
             {"_id": user["_id"]},
             {"$set": {"name": values["name"], "phone": values["phone"]}},
@@ -1060,11 +1064,14 @@ def register_routes(app, svc):
             values = professional_text(data)
         except ValueError as exc:
             raise HTTPException(422, str(exc))
-        db.profile_drafts.update_one(
-            {"_id": user["_id"]},
-            {"$set": {"data": values, "updatedAt": now()}},
-            upsert=True,
-        )
+        with store.write(db, user["_id"]) as session:
+            store.check_references(db, user["_id"], values, session)
+            db.profile_drafts.update_one(
+                {"_id": user["_id"]},
+                {"$set": {"data": values, "updatedAt": now()}},
+                upsert=True,
+                session=session,
+            )
         return {
             "ok": True,
             "message": "Brouillon enregistré. Il reste privé et ne modifie pas votre profil publié.",
@@ -1721,26 +1728,28 @@ def register_routes(app, svc):
             {q for d in docs for q in d["qualificationIds"]}
         ):
             raise HTTPException(422, "Justificatifs manquants pour cette vérification")
-        db.candidates.update_one(
-            {"_id": profile["_id"]},
-            {"$set": {"verifiedQualificationIds": data.qualificationIds}},
+        updated = db.candidates.update_one(
+            {
+                "_id": profile["_id"],
+                "diplomaIds": profile["diplomaIds"],
+                "qualificationIds": profile["qualificationIds"],
+            },
+            {
+                "$set": {
+                    "verifiedQualificationIds": data.qualificationIds,
+                    "profileValidated": bool(data.qualificationIds)
+                    and set(data.qualificationIds) == set(profile["qualificationIds"]),
+                }
+            },
         )
+        if not updated.matched_count:
+            raise HTTPException(409, "Profil modifié. Actualisez les justificatifs.")
         svc.audit(
             user,
             "qualification.verification",
             id,
             qualificationIds=data.qualificationIds,
             evidence=data.evidence,
-        )
-        db.candidates.update_one(
-            {"userId": s.identifier(id)},
-            {
-                "$set": {
-                    "profileValidated": bool(data.qualificationIds)
-                    and set(data.qualificationIds)
-                    == set(profile.get("qualificationIds", []))
-                }
-            },
         )
         loyalty.sync(db, db.users.find_one({"_id": s.identifier(id)}))
         return {"ok": True}

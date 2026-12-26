@@ -6,6 +6,7 @@ import httpx
 import pytest
 import main
 import cloud_scan
+from conftest import select_pilot
 from test_identity_diplomas import pdf, upload
 
 CLEAN = b'{"CleanResult":true,"FoundViruses":[]}'
@@ -80,13 +81,13 @@ def cv(client, content):
     ],
 )
 def test_failure_never_replaces_files(client, register, scanner, monkeypatch, reply):
-    register()
+    user = register()
     old = pdf()
     assert cv(client, old).status_code == 200
     before = main.db.files.find_one()
     count = main.db.diplomas.count_documents({})
     calls, replies = scanner
-    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    select_pilot(monkeypatch, user)
     if reply:
         replies.extend([reply, reply])
     assert cv(client, old + b"\n").status_code in (422, 503)
@@ -98,8 +99,8 @@ def test_failure_never_replaces_files(client, register, scanner, monkeypatch, re
 
 @pytest.mark.parametrize("body", [CLEAN, b'{"CleanResult":true,"FoundViruses":null}'])
 def test_clean_verdict_for_both_routes(client, register, scanner, monkeypatch, body):
-    register()
-    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    user = register()
+    select_pilot(monkeypatch, user)
     calls, replies = scanner
     replies.extend([(200, body)] * 2)
     data = pdf()
@@ -110,9 +111,9 @@ def test_clean_verdict_for_both_routes(client, register, scanner, monkeypatch, b
 
 
 def test_shared_budget(client, register, scanner, monkeypatch):
-    register()
+    user = register()
     calls, replies = scanner
-    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    select_pilot(monkeypatch, user)
     monkeypatch.setenv("CLOUDMERSIVE_MONTHLY_LIMIT", "3")
     assert upload(client).status_code == 503
     replies.extend([(200, CLEAN)] * 2)
@@ -140,8 +141,8 @@ def test_concurrent_budget():
 
 
 def test_frequency(client, register, scanner, monkeypatch):
-    register()
-    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    user = register()
+    select_pilot(monkeypatch, user)
     for _ in range(6):
         assert upload(client).status_code == 503
     assert cv(client, pdf()).status_code == 429
@@ -149,15 +150,15 @@ def test_frequency(client, register, scanner, monkeypatch):
 
 
 def test_no_scan_without_verification(client, register, scanner, monkeypatch):
-    register(verified=False)
-    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    user = register(verified=False)
+    select_pilot(monkeypatch, user)
     assert cv(client, pdf()).status_code == upload(client).status_code == 403
     assert not scanner[0]
 
 
 def test_staging_lock(client, register, scanner, monkeypatch):
-    register()
-    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    user = register()
+    select_pilot(monkeypatch, user)
     monkeypatch.setenv("STAGING_DISABLE_UPLOADS", "true")
     assert cv(client, pdf()).status_code == upload(client).status_code == 403
     assert not scanner[0]
@@ -171,8 +172,8 @@ def test_invalid_budget(scanner, monkeypatch, limit):
 
 
 def test_max_pdf_and_excess(client, register, scanner, monkeypatch):
-    register()
-    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    user = register()
+    select_pilot(monkeypatch, user)
     from io import BytesIO
     from pypdf import PdfWriter
     from pypdf.generic import DecodedStreamObject, NameObject
@@ -199,8 +200,8 @@ def test_max_pdf_and_excess(client, register, scanner, monkeypatch):
 def test_counter_unavailable(client, register, scanner, monkeypatch):
     from pymongo.errors import AutoReconnect
 
-    register()
-    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    user = register()
+    select_pilot(monkeypatch, user)
 
     def fail(*args):
         raise AutoReconnect()
@@ -212,8 +213,8 @@ def test_counter_unavailable(client, register, scanner, monkeypatch):
 
 
 def test_no_fallback(client, register, scanner, monkeypatch):
-    register()
-    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    user = register()
+    select_pilot(monkeypatch, user)
     monkeypatch.delenv("CLOUDMERSIVE_API_KEY")
     monkeypatch.setenv("SCAN_URL", "https://example.invalid")
     assert cv(client, pdf()).status_code == 503
@@ -222,8 +223,8 @@ def test_no_fallback(client, register, scanner, monkeypatch):
 
 
 def test_busy_does_not_consume_quota(client, register, scanner, monkeypatch):
-    register()
-    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    user = register()
+    select_pilot(monkeypatch, user)
     with main._pdf_slot:
         assert cv(client, pdf()).status_code == 503
     assert not scanner[0]
@@ -232,8 +233,8 @@ def test_busy_does_not_consume_quota(client, register, scanner, monkeypatch):
 def test_shared_ip_limit(client, register, scanner, monkeypatch):
     from types import SimpleNamespace
 
-    register()
-    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    user = register()
+    select_pilot(monkeypatch, user)
     request = SimpleNamespace(client=SimpleNamespace(host="testclient"))
     for _ in range(30):
         main.throttle(request, "pdf", 30)

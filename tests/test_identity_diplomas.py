@@ -149,7 +149,9 @@ def test_scanner_failure_is_closed_and_document_quota_is_enforced(
 ):
     user = register()
     count = main.db.diplomas.count_documents({})
-    monkeypatch.setattr(main, "ENVIRONMENT", "staging")
+    from conftest import select_pilot
+
+    select_pilot(monkeypatch, user)
     scanned = []
 
     def scanner(content):
